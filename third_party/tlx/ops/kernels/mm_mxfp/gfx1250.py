@@ -951,7 +951,8 @@ def _mxgemm_defer_bottom_k_step(c00, c01, c10, c11, a00, sa00, b00, sb00, a_desc
                                 CLUSTER_SIZE: tl.constexpr, CLUSTER_MULTICAST: tl.constexpr, GROUP_SIZE_M: tl.constexpr,
                                 XCD_REMAP_MODE: tl.constexpr, CLUSTER_BARRIER_INTERVAL: tl.constexpr,
                                 CLUSTER_LAYOUT: tl.constexpr, SPLIT_CLUSTER_BARRIER: tl.constexpr,
-                                MERGED_BARRIER: tl.constexpr = False, CLUSTER_STEP: tl.constexpr = None, a_srow=None):
+                                MERGED_BARRIER: tl.constexpr = False, CLUSTER_STEP: tl.constexpr = None, a_srow=None,
+                                ROW_PAIR_BURST: tl.constexpr = False):
     # One steady BK128 step of the deferred-bottom schedule. This matches the
     # DEFER_BOTTOM body of the persistent kernel's dynamic-slot K loop.
     # Pin every dot to the output store's native WMMA layout. A peeled step
@@ -985,6 +986,7 @@ def _mxgemm_defer_bottom_k_step(c00, c01, c10, c11, a00, sa00, b00, sb00, a_desc
         # completion. C10 first spends one WMMA on each of the two TDM refill
         # loads (descriptor SALU, then the load).
         C00_READS_PER_WMMA: tl.constexpr = 4
+        ROW_PAIR_BURST_READS_PER_WMMA: tl.constexpr = 12
         NEXT_READS_PER_WMMA: tl.constexpr = 3
         TDM_WMMAS: tl.constexpr = 2
         C00_GROUPS: tl.constexpr = (C00_READS + C00_READS_PER_WMMA - 1) // C00_READS_PER_WMMA
@@ -1004,12 +1006,23 @@ def _mxgemm_defer_bottom_k_step(c00, c01, c10, c11, a00, sa00, b00, sb00, a_desc
             b01, sb01 = _mxgemm_persistent_b(b_buf, bs_buf, slot, 0, 1, BN, BK, DB, BUFFERS, RELAXED=True)
             a10, sa10 = _mxgemm_persistent_a(a_buf, as_buf, slot, 1, 0, BM, BK, DA, BUFFERS, RELAXED=True)
         c00 = _mxgemm_native_dot(a00, sa00, "e4m3", b00, sb00, DTYPE_B, c00, tiles_per_warp=[2, 2])
-        # Front-load the reads so the release drain before the signal has
-        # several WMMAs of cover.
-        for _ in tl.static_range(C00_GROUPS):
-            tlx.amd_sched_group_barrier(0x8, 1, 107)
-            tlx.amd_sched_group_barrier(0x100, C00_READS_PER_WMMA, 107)
-        tlx.amd_sched_group_barrier(0x8, DOT_WMMAS - C00_GROUPS, 107)
+        if ROW_PAIR_BURST:
+            # Row-paired operands: issue all of C00's reads in the first
+            # three WMMAs so the release drain before the signal has the
+            # remaining WMMAs of cover. The anchored LDS bases requested by
+            # ROW_PAIR_BURST keep the burst free of address VALU.
+            tl.static_assert(C00_READS <= 3 * ROW_PAIR_BURST_READS_PER_WMMA and DOT_WMMAS > 3)
+            for _ in tl.static_range(3):
+                tlx.amd_sched_group_barrier(0x8, 1, 107)
+                tlx.amd_sched_group_barrier(0x100, ROW_PAIR_BURST_READS_PER_WMMA, 107)
+            tlx.amd_sched_group_barrier(0x8, DOT_WMMAS - 3, 107)
+        else:
+            # Front-load the reads so the release drain before the signal has
+            # several WMMAs of cover.
+            for _ in tl.static_range(C00_GROUPS):
+                tlx.amd_sched_group_barrier(0x8, 1, 107)
+                tlx.amd_sched_group_barrier(0x100, C00_READS_PER_WMMA, 107)
+            tlx.amd_sched_group_barrier(0x8, DOT_WMMAS - C00_GROUPS, 107)
         tlx.amd_sched_barrier()
         tlx.async_amd_descriptor_wait((BUFFERS - 2) * LOADS)
         tlx.named_barrier_arrive(0, tlx.num_warps() * 32)
@@ -1292,6 +1305,7 @@ def mxgemm_tdm_persistent_kernel(
     SCALE_WAVE256: tl.constexpr = False,
     A_ROW_PAIRS: tl.constexpr = False,
     B_ROW_PAIRS: tl.constexpr = False,
+    ROW_PAIR_BURST: tl.constexpr = False,
     NUM_GROUPS: tl.constexpr = 0,
     tile_meta0=None,
     tile_meta1=None,
@@ -1388,6 +1402,9 @@ def mxgemm_tdm_persistent_kernel(
                          "MERGED_HANDOFF_BARRIER requires the four-buffer static-slot loop")
     if STATIC_CLUSTER_STEPS:
         tl.static_assert(STATIC_SLOT_UNROLL, "STATIC_CLUSTER_STEPS requires the static-slot loop")
+    if ROW_PAIR_BURST:
+        tl.static_assert(MERGED_HANDOFF_BARRIER and A_ROW_PAIRS and B_ROW_PAIRS,
+                         "ROW_PAIR_BURST requires MERGED_HANDOFF_BARRIER with A_ROW_PAIRS and B_ROW_PAIRS")
 
     # "block128" scales: one row per 128 tile rows. "wave256" scales (see
     # pack_scale): one row per 256 tile rows, so each wave reads the scales of
@@ -1523,7 +1540,7 @@ def mxgemm_tdm_persistent_kernel(
             a_buf, b_buf, as_buf, bs_buf, off_m, off_n, 0, 0, 1, BLOCK_M, BLOCK_N, BLOCK_K, 1, DB, DTYPE_B, NUM_BUFFERS,
             "partial", LOADS, GROUPED_PREFETCH, PREFETCH_B_AFTER_C10, CLUSTER_SIZE, CLUSTER_MULTICAST, GROUP_SIZE_M,
             XCD_REMAP_MODE, CLUSTER_BARRIER_INTERVAL, CLUSTER_LAYOUT, SPLIT_CLUSTER_BARRIER,
-            MERGED_BARRIER=MERGED_HANDOFF_BARRIER, a_srow=a_srow)
+            MERGED_BARRIER=MERGED_HANDOFF_BARRIER, ROW_PAIR_BURST=ROW_PAIR_BURST, a_srow=a_srow)
         if W256_PEEL_STEP:
             sa00, _ = _mxgemm_scale_quads(sa00, False)
             sb00, _ = _mxgemm_scale_quads(sb00, True)
@@ -1577,7 +1594,8 @@ def mxgemm_tdm_persistent_kernel(
                     bs_buf, off_m, off_n, j, slots[j], slots[(j + 1) % NUM_BUFFERS], BLOCK_M, BLOCK_N, BLOCK_K, 1, DB,
                     DTYPE_B, NUM_BUFFERS, "partial", LOADS, GROUPED_PREFETCH, PREFETCH_B_AFTER_C10, CLUSTER_SIZE,
                     CLUSTER_MULTICAST, GROUP_SIZE_M, XCD_REMAP_MODE, CLUSTER_BARRIER_INTERVAL, CLUSTER_LAYOUT,
-                    SPLIT_CLUSTER_BARRIER, MERGED_BARRIER=MERGED_HANDOFF_BARRIER, a_srow=a_srow)
+                    SPLIT_CLUSTER_BARRIER, MERGED_BARRIER=MERGED_HANDOFF_BARRIER, ROW_PAIR_BURST=ROW_PAIR_BURST,
+                    a_srow=a_srow)
             REST: tl.constexpr = STEADY_STEPS - PEEL
             UNROLLED_END: tl.constexpr = PEEL + REST - REST % NUM_BUFFERS
             for i in tl.range(PEEL, UNROLLED_END, NUM_BUFFERS):
@@ -1591,7 +1609,8 @@ def mxgemm_tdm_persistent_kernel(
                         slots[(PEEL + j + 1) % NUM_BUFFERS], BLOCK_M, BLOCK_N, BLOCK_K, 1, DB, DTYPE_B, NUM_BUFFERS,
                         "partial", LOADS, GROUPED_PREFETCH, PREFETCH_B_AFTER_C10, CLUSTER_SIZE, CLUSTER_MULTICAST,
                         GROUP_SIZE_M, XCD_REMAP_MODE, CLUSTER_BARRIER_INTERVAL, CLUSTER_LAYOUT, SPLIT_CLUSTER_BARRIER,
-                        MERGED_BARRIER=MERGED_HANDOFF_BARRIER, CLUSTER_STEP=_mxgemm_can_be_cluster_step(
+                        MERGED_BARRIER=MERGED_HANDOFF_BARRIER, ROW_PAIR_BURST=ROW_PAIR_BURST,
+                        CLUSTER_STEP=_mxgemm_can_be_cluster_step(
                             PEEL + j +
                             NUM_BUFFERS, NUM_BUFFERS, CLUSTER_BARRIER_INTERVAL) if STATIC_CLUSTER_STEPS else None,
                         a_srow=a_srow)
@@ -1602,7 +1621,7 @@ def mxgemm_tdm_persistent_kernel(
                     slots[(UNROLLED_END + j + 1) % NUM_BUFFERS], BLOCK_M, BLOCK_N, BLOCK_K, 1, DB, DTYPE_B, NUM_BUFFERS,
                     "partial", LOADS, GROUPED_PREFETCH, PREFETCH_B_AFTER_C10, CLUSTER_SIZE, CLUSTER_MULTICAST,
                     GROUP_SIZE_M, XCD_REMAP_MODE, CLUSTER_BARRIER_INTERVAL, CLUSTER_LAYOUT, SPLIT_CLUSTER_BARRIER,
-                    MERGED_BARRIER=MERGED_HANDOFF_BARRIER, a_srow=a_srow)
+                    MERGED_BARRIER=MERGED_HANDOFF_BARRIER, ROW_PAIR_BURST=ROW_PAIR_BURST, a_srow=a_srow)
             slot = slots[STEADY_STEPS % NUM_BUFFERS]
             if W256_STEP:
                 sa00, _ = _mxgemm_scale_quads(sa00, False)
@@ -3646,6 +3665,7 @@ def mxgemm_tdm_pipelined(
     ENABLE_WMMA_QUEUING: bool = False,
     A_ROW_PAIRS: bool = False,
     B_ROW_PAIRS: bool = False,
+    ROW_PAIR_BURST: bool = False,
 ) -> torch.Tensor:
     """Run MXFP GEMM, optionally with the persistent sliceMNK kernel.
 
@@ -3704,6 +3724,11 @@ def mxgemm_tdm_pipelined(
     refills the slot and reads the next one across C10 and C11.
     ``STATIC_CLUSTER_STEPS`` tests the periodic cluster rendezvous only in
     the unrolled steps that can reach it. Both require ``STATIC_SLOT_UNROLL``.
+    ``ROW_PAIR_BURST`` issues the merged step's C00 reads in the first three
+    WMMAs, so the release drain before the signal has the rest of C00 as
+    cover. It needs ``MERGED_HANDOFF_BARRIER`` with ``A_ROW_PAIRS`` and
+    ``B_ROW_PAIRS``, and passes the HIP option ``anchor_lds_bases`` so the
+    burst does not need address VALU.
 
     ``SCALE_LAYOUT`` names the preshuffled scale format. ``"block128"``
     (default) stores one row per 128 M/N rows. ``"wave256"`` stores one row
@@ -3740,10 +3765,11 @@ def mxgemm_tdm_pipelined(
     if not PERSISTENT and (CLUSTER_LAYOUT != "linear" or SPLIT_CLUSTER_BARRIER or EARLY_C_STORES or STATIC_SLOT_UNROLL
                            or OUTPUT_C_SLOTS is not None or OVERLAP_PEEL or MERGED_HANDOFF_BARRIER
                            or STATIC_CLUSTER_STEPS or SCALE_LAYOUT != "block128" or ENABLE_WMMA_QUEUING or A_ROW_PAIRS
-                           or B_ROW_PAIRS):
+                           or B_ROW_PAIRS or ROW_PAIR_BURST):
         raise ValueError("CLUSTER_LAYOUT, SPLIT_CLUSTER_BARRIER, EARLY_C_STORES, STATIC_SLOT_UNROLL, "
                          "OUTPUT_C_SLOTS, OVERLAP_PEEL, MERGED_HANDOFF_BARRIER, STATIC_CLUSTER_STEPS, "
-                         "SCALE_LAYOUT, ENABLE_WMMA_QUEUING, A_ROW_PAIRS, and B_ROW_PAIRS require PERSISTENT")
+                         "SCALE_LAYOUT, ENABLE_WMMA_QUEUING, A_ROW_PAIRS, B_ROW_PAIRS, and ROW_PAIR_BURST "
+                         "require PERSISTENT")
     if PERSISTENT:
         if TILES_PER_WARP != (2, 2):
             raise ValueError("persistent MXFP requires TILES_PER_WARP=(2, 2)")
@@ -3779,6 +3805,8 @@ def mxgemm_tdm_pipelined(
             raise ValueError("A_ROW_PAIRS and B_ROW_PAIRS require BK128 (pack with pack_row_pairs(x, 128))")
         if B_ROW_PAIRS and not (TRANSPOSE_B and DTYPE_B != "e2m1"):
             raise ValueError("B_ROW_PAIRS requires transposed FP8 B")
+        if ROW_PAIR_BURST and not (MERGED_HANDOFF_BARRIER and A_ROW_PAIRS and B_ROW_PAIRS):
+            raise ValueError("ROW_PAIR_BURST requires MERGED_HANDOFF_BARRIER with A_ROW_PAIRS and B_ROW_PAIRS")
         if OVERLAP_PEEL and not (CROSS_TILE_PREFETCH and BLOCK_K == 128 and K // BLOCK_K > NUM_BUFFERS
                                  and not (SPLIT_CLUSTER_BARRIER or EARLY_C_STORES)):
             raise ValueError("OVERLAP_PEEL requires BK128, cross-tile prefetch, more K tiles than buffers, and no "
@@ -3810,8 +3838,9 @@ def mxgemm_tdm_pipelined(
                 SPLIT_CLUSTER_BARRIER=SPLIT_CLUSTER_BARRIER, EARLY_C_STORES=EARLY_C_STORES,
                 STATIC_SLOT_UNROLL=STATIC_SLOT_UNROLL, OUTPUT_C_SLOTS=OUTPUT_C_SLOTS, OVERLAP_PEEL=OVERLAP_PEEL,
                 MERGED_HANDOFF_BARRIER=MERGED_HANDOFF_BARRIER, STATIC_CLUSTER_STEPS=STATIC_CLUSTER_STEPS,
-                SCALE_WAVE256=SCALE_LAYOUT == "wave256", A_ROW_PAIRS=A_ROW_PAIRS, B_ROW_PAIRS=B_ROW_PAIRS, num_warps=4,
-                waves_per_eu=1, ctas_per_cga=(CLUSTER_SIZE, 1, 1), enable_wmma_queuing=ENABLE_WMMA_QUEUING)
+                SCALE_WAVE256=SCALE_LAYOUT == "wave256", A_ROW_PAIRS=A_ROW_PAIRS, B_ROW_PAIRS=B_ROW_PAIRS,
+                ROW_PAIR_BURST=ROW_PAIR_BURST, num_warps=4, waves_per_eu=1, ctas_per_cga=(CLUSTER_SIZE, 1, 1),
+                enable_wmma_queuing=ENABLE_WMMA_QUEUING, **({"anchor_lds_bases": True} if ROW_PAIR_BURST else {}))
         return mxgemm_tdm_pipelined_kernel[grid](
             a,
             b,
