@@ -1153,8 +1153,13 @@ def _mxgemm_c_slot_wait(PENDINGS: tl.constexpr):
 
 @triton.jit
 def _mxgemm_c_tdm_store(desc, view, offsets, CLAMP: tl.constexpr = False):
+    # gfx1250: a TDM store can read LDS before this wave's fill writes reach
+    # it, even after s_wait_dscnt 0 and the fill barrier, and write the slot's
+    # previous contents to C. Every wave drains its writes before the barrier
+    # that orders them with the store.
     # CLAMP counts the descriptor's bounds from its base, so a grouped tile's
     # row limit holds for every chunk; otherwise they start at each chunk.
+    tlx.amd_lds_write_drain(view)
     tlx.async_amd_descriptor_store(desc, view, offsets, clamp_bounds=CLAMP)
 
 
@@ -3401,6 +3406,7 @@ def mxgemm_tdm_pipelined_kernel(
                             c10.to(tlx.dtype_of(c_ptr)))
             tlx.local_store(tlx.local_slice(c_view, [SUBTILE_M, SUBTILE_N], [SUBTILE_M, SUBTILE_N]),
                             c11.to(tlx.dtype_of(c_ptr)))
+            tlx.amd_lds_write_drain(c_view)
             tlx.async_amd_descriptor_store(c_desc, c_view, [c_off_m, c_off_n], clamp_bounds=True)
             tlx.async_amd_descriptor_wait(0)
     elif SCHEDULE == "sliceNK":
