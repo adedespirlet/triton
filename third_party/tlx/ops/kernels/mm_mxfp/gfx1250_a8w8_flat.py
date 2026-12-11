@@ -2,7 +2,8 @@
 
 This is ``mxgemm_tdm_persistent_kernel`` from gfx1250.py with every compile-time choice
 resolved to the fastest known configuration. It compiles to the same instructions as that
-kernel launched with the options below; only the problem size remains a parameter.
+kernel launched with the options below, plus the L2 prefetch of A listed last; only the
+problem size remains a parameter.
 
 Fixed choices:
   * 256x256 output tiles, 128 K elements per K step, four waves per workgroup.
@@ -11,6 +12,9 @@ Fixed choices:
     (``pack_scale(x, layout="wave256")``), C in a 16-bit float type.
   * 4x4 clusters of workgroups that share A and B through TDM multicast and meet every 16 K
     steps (every 32 when a tile has 64 K steps or more).
+  * An L2 prefetch of A, once every four K steps, only when a tile has 64 K steps or more
+    (K >= 8192). It pays off at K = 8192 and gains nothing at K = 4096, so it is disabled
+    for shorter K.
   * Compile options: num_warps=4, waves_per_eu=1, ctas_per_cga=(16, 1, 1),
     enable_wmma_queuing=True, anchor_lds_bases=True.
 
@@ -94,6 +98,24 @@ def _load_k_step(ad, bd, asd, bsd, a_buf, b_buf, as_buf, bs_buf, k, slot):
         (tlx.update_tensor_descriptor(bsd, add_offsets=[0, k * 1024],
                                       clamp_bounds=False), tlx.local_view(bs_buf, slot), 10),
     ], multicast_masks=[a_mask, b_mask])
+
+
+@triton.jit
+def _prefetch_a(a_pf, off_m, k, K_STEPS: tl.constexpr):
+    # Requests K steps k .. k + 3 of a quarter of the A rows of the tile at A row off_m into the
+    # L2 cache, ahead of the TDM loads of those steps. a_pf describes all of A as
+    # [tile, row pair, byte].
+    # One call is 128 lines of 256 bytes (32 row pairs x 4 K steps): one line per lane, one
+    # prefetch instruction per wave. The 4 workgroups of the cluster that load the same A rows
+    # (same rank % 4) each take a different quarter, chosen by rank // 4.
+    # Only A is prefetched: prefetching B gains nothing, and a second prefetch in a K step
+    # delays that step's LDS reads.
+    # The prefetch is non-speculative: it looks up the translation of its address even when it
+    # is not cached, and an unmapped address is a fault on the host. k is therefore clamped so
+    # that the four K steps stay inside the tile's K range, which keeps every address inside A.
+    koff = tl.minimum(k, K_STEPS - 4) * 256
+    rank = tlx.cluster_cta_rank()
+    tlx.amd_descriptor_prefetch_tensor(a_pf, [off_m // 256, (rank // 4) * 32, koff])
 
 
 @triton.jit
@@ -366,6 +388,13 @@ def mxgemm_a8w8_flat_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.constex
     k_steps = K // 128
     # The cluster meets before the loads of every K step that is a multiple of this interval.
     CLUSTER_INTERVAL: tl.constexpr = 32 if K // 128 >= 64 else 16
+    # A is prefetched into the L2 cache when a tile has 64 K steps or more. With 32 K steps the
+    # prefetch gains nothing.
+    PREFETCH_A: tl.constexpr = K // 128 >= 64
+    if PREFETCH_A:
+        # One block is the request of one workgroup: 32 row pairs x 4 K steps.
+        a_pf = tl.make_tensor_descriptor(a_ptr, [M // 256, 128, 2 * K], [256 * stride_am, 2 * stride_am,
+                                                                         tl.constexpr(1)], [1, 32, 1024])
     pid = tl.program_id(0)
     tile = 16 * _remap_cluster(pid // 16, NUM_PROGRAMS // 16) + pid % 16
     phase = 0  # ring slot of K step 0 of the current tile
@@ -411,6 +440,9 @@ def mxgemm_a8w8_flat_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.constex
         STEADY_END: tl.constexpr = K // 128 - RING
         UNROLLED_END: tl.constexpr = 1 + (STEADY_END - 1) - (STEADY_END - 1) % RING
         for i in tl.range(1, UNROLLED_END, RING):
+            if PREFETCH_A:
+                # The four K steps that the next iteration loads.
+                _prefetch_a(a_pf, off_m, i + 2 * RING, K // 128)
             for j in tl.static_range(RING):
                 # i = 1 (mod 4): only the last copy refills a K step that can be a multiple of
                 # the cluster interval.
