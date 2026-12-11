@@ -119,21 +119,23 @@ def _scale_view(s_buf, slot):
 
 
 @triton.jit
-def _read_a_half(a_buf, slot, HALF: tl.constexpr):
+def _read_a_half(a_buf, slot, HALF: tl.constexpr, RELAXED: tl.constexpr):
     # Reads A rows [HALF * 128, HALF * 128 + 128) of a slot from LDS into registers (16 ds_load_b128
-    # per wave). No barrier is added for this read: the caller has synchronized the workgroup.
+    # per wave).
+    # RELAXED: the caller has synchronized the workgroup; the compiler adds no barrier for this read.
     tl.assume(slot >= 0)
     tl.assume(slot < RING)
-    return tlx.local_load(_a_half_view(a_buf, slot, HALF), relaxed=True)
+    return tlx.local_load(_a_half_view(a_buf, slot, HALF), relaxed=RELAXED)
 
 
 @triton.jit
-def _read_b_half(b_buf, slot, HALF: tl.constexpr):
+def _read_b_half(b_buf, slot, HALF: tl.constexpr, RELAXED: tl.constexpr):
     # Reads B rows [HALF * 128, HALF * 128 + 128) of a slot from LDS into registers (16 ds_load_b128
-    # per wave). No barrier is added for this read: the caller has synchronized the workgroup.
+    # per wave).
+    # RELAXED: the caller has synchronized the workgroup; the compiler adds no barrier for this read.
     tl.assume(slot >= 0)
     tl.assume(slot < RING)
-    return tlx.local_load(_b_half_view(b_buf, slot, HALF), relaxed=True)
+    return tlx.local_load(_b_half_view(b_buf, slot, HALF), relaxed=RELAXED)
 
 
 @triton.jit
@@ -227,31 +229,26 @@ def _interleave_reads(sync_id: tl.constexpr):
 
 
 @triton.jit
-def _k_step(c00, c01, c10, c11, a00, sa, b00, sb, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, as_buf, bs_buf,
-            off_m, off_n, k, slot, next_slot, MEET_INTERVAL: tl.constexpr):
-    # Computes K step `k` of a tile from ring slot `slot` and returns the updated accumulators
-    # plus the next step's (a00, A scales, b00, B scales), read from `next_slot`.
-    # a00, b00 are this step's first halves, sa and sb its scales for all 256 rows; all four are
-    # already in registers. The step also refills `slot` with K step k + 4.
+def _k_step(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, as_buf,
+            bs_buf, off_m, off_n, k, slot, next_slot, MEET_INTERVAL: tl.constexpr):
+    # Computes K step `k` of a tile and returns the updated accumulators plus all operands of the
+    # next step, read from `next_slot`: (a00, A scales, b00, B scales, a10, b01).
+    # This step's operands are already in registers: a00, b00, a10, b01 and the scales sa and sb
+    # of all 256 rows. The step issues no read of its own slot `slot`; it refills `slot` with K
+    # step k + 4.
     # MEET_INTERVAL: the workgroups of the cluster meet before the refill when k + 4 is a multiple
     # of it. 0 omits the test, for a call site where k + 4 can never be such a multiple.
     sa00, sa10 = _split_a_scales(sa)
     sb00, sb01 = _split_b_scales(sb)
 
-    # C00, while reading this slot's second halves b01 and a10 (32 LDS reads).
-    b01 = _read_b_half(b_buf, slot, 1)
-    a10 = _read_a_half(a_buf, slot, 1)
+    # C00: 16 WMMAs, no LDS reads.
     c00 = _dot(a00, sa00, b00, sb00, c00)
-    # Order: (1 WMMA, 12 reads) x 3, then 13 WMMAs that cover the reads' completion.
-    for _ in tl.static_range(3):
-        tlx.amd_sched_group_barrier(0x8, 1, 107)
-        tlx.amd_sched_group_barrier(0x100, 12, 107)
-    tlx.amd_sched_group_barrier(0x8, 13, 107)
     tlx.amd_sched_barrier()
 
     # Workgroup barrier, split around C01. Before signalling, a wave waits until its own TDM
     # loads of step k + 1 have landed (at most steps k + 2 and k + 3 pending) and its reads of
-    # `slot` have returned. After the wait, `slot` may be overwritten and `next_slot` may be read.
+    # `slot`, issued during the previous step, have returned. After the wait, `slot` may be
+    # overwritten and `next_slot` may be read.
     tlx.async_amd_descriptor_wait((RING - 2) * LOADS)
     tlx.named_barrier_arrive(0, tlx.num_warps() * 32)
     tlx.amd_sched_barrier()
@@ -271,33 +268,39 @@ def _k_step(c00, c01, c10, c11, a00, sa, b00, sb, a_desc, b_desc, as_desc, bs_de
             tlx.amd_cluster_wait()
     _load_k_step(ad, bd, asd, bsd, a_buf, b_buf, as_buf, bs_buf, k + RING, slot)
 
-    # C10, while reading the next step's A scales and a00 (17 LDS reads).
+    # C10, while reading the next step's first halves a00 and b00 with their scales (34 LDS
+    # reads). The next C00 uses them, a full C11 later.
     a00_next, sa_next = _read_a00_and_tile_scales(a_buf, as_buf, next_slot, True)
+    b00_next, sb_next = _read_b00_and_tile_scales(b_buf, bs_buf, next_slot, True)
     c10 = _dot(a10, sa10, b00, sb00, c10)
     # Order: descriptor setup, 1 WMMA, TDM load 1; descriptor setup, 1 WMMA, TDM load 2;
-    # (1 WMMA, 3 reads) x 6; then 8 WMMAs.
+    # (1 WMMA, 3 reads) x 12 (the last group has 1 read); then 2 WMMAs.
     tlx.amd_sched_group_barrier(0x4, 8, 108)
     tlx.amd_sched_group_barrier(0x8, 1, 108)
     tlx.amd_sched_group_barrier(0x10, 1, 108)
     tlx.amd_sched_group_barrier(0x4, 6, 108)
     tlx.amd_sched_group_barrier(0x8, 1, 108)
     tlx.amd_sched_group_barrier(0x10, 1, 108)
-    for _ in tl.static_range(6):
+    for _ in tl.static_range(12):
         tlx.amd_sched_group_barrier(0x8, 1, 108)
         tlx.amd_sched_group_barrier(0x100, 3, 108)
-    tlx.amd_sched_group_barrier(0x8, 8, 108)
+    tlx.amd_sched_group_barrier(0x8, 2, 108)
     tlx.amd_sched_barrier()
 
-    # C11, while reading the next step's B scales and b00 (17 LDS reads).
-    b00_next, sb_next = _read_b00_and_tile_scales(b_buf, bs_buf, next_slot, True)
+    # C11, while reading the next step's second halves a10 and b01 (32 LDS reads).
+    a10_next = _read_a_half(a_buf, next_slot, 1, True)
+    b01_next = _read_b_half(b_buf, next_slot, 1, True)
     c11 = _dot(a10, sa10, b01, sb01, c11)
-    # Order: (1 WMMA, 3 reads) x 6, then 10 WMMAs.
-    for _ in tl.static_range(6):
+    # Order: (1 WMMA, 3 reads) x 4, (1 WMMA, 2 reads) x 10, then 2 WMMAs.
+    for _ in tl.static_range(4):
         tlx.amd_sched_group_barrier(0x8, 1, 109)
         tlx.amd_sched_group_barrier(0x100, 3, 109)
-    tlx.amd_sched_group_barrier(0x8, 10, 109)
+    for _ in tl.static_range(10):
+        tlx.amd_sched_group_barrier(0x8, 1, 109)
+        tlx.amd_sched_group_barrier(0x100, 2, 109)
+    tlx.amd_sched_group_barrier(0x8, 2, 109)
     tlx.amd_sched_barrier()
-    return c00, c01, c10, c11, a00_next, sa_next, b00_next, sb_next
+    return c00, c01, c10, c11, a00_next, sa_next, b00_next, sb_next, a10_next, b01_next
 
 
 @triton.jit
@@ -381,18 +384,22 @@ def mxgemm_a8w8_flat_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.constex
     tlx.async_amd_descriptor_wait((RING - 1) * LOADS)  # this wave's loads of K step 0 have landed
     a00, sa = _read_a00_and_tile_scales(a_buf, as_buf, 0, False)
     b00, sb = _read_b00_and_tile_scales(b_buf, bs_buf, 0, False)
-    c00, c01, c10, c11, a00, sa, b00, sb = _k_step(
+    a10 = _read_a_half(a_buf, 0, 1, False)
+    b01 = _read_b_half(b_buf, 0, 1, False)
+    c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(
         tl.zeros((128, 128), tl.float32), tl.zeros((128, 128), tl.float32), tl.zeros((128, 128), tl.float32),
-        tl.zeros((128, 128), tl.float32), a00, sa, b00, sb, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, as_buf,
-        bs_buf, off_m, off_n, 0, 0, 1, CLUSTER_INTERVAL)
+        tl.zeros((128, 128), tl.float32), a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
+        as_buf, bs_buf, off_m, off_n, 0, 0, 1, CLUSTER_INTERVAL)
 
     # ---------------------------------------------------------------- tiles
     while tile < total_tiles:
         off_m, off_n = _tile_origin(tile, num_n)
-        # Entry: c00..c11 hold K step 0. Read K step 1's first halves and scales.
+        # Entry: c00..c11 hold K step 0. Read all of K step 1's operands and scales.
         slot1 = tl.where(phase == RING - 1, 0, phase + 1)
         a00, sa = _read_a00_and_tile_scales(a_buf, as_buf, slot1, False)
         b00, sb = _read_b00_and_tile_scales(b_buf, bs_buf, slot1, False)
+        a10 = _read_a_half(a_buf, slot1, 1, False)
+        b01 = _read_b_half(b_buf, slot1, 1, False)
         # The four ring slots of this tile: K step k uses slots[k % 4].
         slot2 = tl.where(slot1 == RING - 1, 0, slot1 + 1)
         slot3 = tl.where(slot2 == RING - 1, 0, slot2 + 1)
@@ -407,14 +414,14 @@ def mxgemm_a8w8_flat_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.constex
             for j in tl.static_range(RING):
                 # i = 1 (mod 4): only the last copy refills a K step that can be a multiple of
                 # the cluster interval.
-                c00, c01, c10, c11, a00, sa, b00, sb = _k_step(
-                    c00, c01, c10, c11, a00, sa, b00, sb, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, as_buf,
-                    bs_buf, off_m, off_n, i + j, slots[(1 + j) % RING], slots[(2 + j) % RING],
+                c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(
+                    c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
+                    as_buf, bs_buf, off_m, off_n, i + j, slots[(1 + j) % RING], slots[(2 + j) % RING],
                     CLUSTER_INTERVAL if j == RING - 1 else 0)
         for j in tl.static_range((STEADY_END - 1) % RING):
-            c00, c01, c10, c11, a00, sa, b00, sb = _k_step(
-                c00, c01, c10, c11, a00, sa, b00, sb, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, as_buf, bs_buf,
-                off_m, off_n, UNROLLED_END + j, slots[(UNROLLED_END + j) % RING],
+            c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(
+                c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
+                as_buf, bs_buf, off_m, off_n, UNROLLED_END + j, slots[(UNROLLED_END + j) % RING],
                 slots[(UNROLLED_END + j + 1) % RING], CLUSTER_INTERVAL)
         # The tail takes its scales per half; only the first halves of sa and sb are used.
         sa00, sa10 = _split_a_scales(sa)
