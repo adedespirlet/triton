@@ -1,9 +1,9 @@
 """MXFP8 A8W8 GEMM for gfx1250, C = A @ B.T: one schedule, written without options.
 
 This is ``mxgemm_tdm_persistent_kernel`` from gfx1250.py with every compile-time choice
-resolved to the fastest known configuration. It compiles to the same instructions as that
-kernel launched with the options below, plus the L2 prefetch of A listed last; only the
-problem size remains a parameter.
+resolved to the fastest known configuration; only the problem size remains a parameter. It
+compiles to the same instructions as that kernel launched with the options below, except for
+the two choices listed last: the L2 prefetch of A and the tile boundary.
 
 Fixed choices:
   * 256x256 output tiles, 128 K elements per K step, four waves per workgroup.
@@ -15,6 +15,9 @@ Fixed choices:
   * An L2 prefetch of A, once every four K steps, only when a tile has 64 K steps or more
     (K >= 8192). It pays off at K = 8192 and gains nothing at K = 4096, so it is disabled
     for shorter K.
+  * At a tile boundary, the last four K steps keep the schedule of the others, and the ring
+    slot of the next tile's K step 0 stages two of the four C quadrants. The A and B slots are
+    therefore not split into LDS partitions.
   * Compile options: num_warps=4, waves_per_eu=1, ctas_per_cga=(16, 1, 1),
     enable_wmma_queuing=True, anchor_lds_bases=True.
 
@@ -78,7 +81,7 @@ def _descriptors_at(a_desc, b_desc, as_desc, bs_desc, off_m, off_n):
 def _load_k_step(ad, bd, asd, bsd, a_buf, b_buf, as_buf, bs_buf, k, slot):
     # Issues the two asynchronous TDM loads that copy K step `k` of a tile from global memory
     # into ring slot `slot`. ad, bd, asd, bsd are the descriptors already moved to the tile.
-    # Load 1 copies A (issued by waves 0 and 2, one LDS partition each) and B (waves 1 and 3);
+    # Load 1 copies A (issued by waves 0 and 2) and B (waves 1 and 3);
     # load 2 copies their scales.
     # Multicast: the 4 workgroups of the cluster with the same rank % 4 load the same A rows,
     # the 4 with the same rank // 4 the same B rows; the masks name those workgroups.
@@ -186,30 +189,6 @@ def _read_b00_and_tile_scales(b_buf, bs_buf, slot, RELAXED: tl.constexpr):
 
 
 @triton.jit
-def _read_a_half_and_scales(a_buf, as_buf, slot, HALF: tl.constexpr):
-    # Reads from a slot, into registers: the A scales of rows [HALF * 128, HALF * 128 + 128), then
-    # those A rows. Returns (rows, scales).
-    tl.assume(slot >= 0)
-    tl.assume(slot < RING)
-    rows = _a_half_view(a_buf, slot, HALF)
-    scales = tlx.local_load(tlx.local_slice(_scale_view(as_buf, slot), [HALF * 128, 0], [128, 4]))
-    scales = tlx.require_layout(scales, tlx.layout(shape=((32, 2, 2), (4, 2)), stride=((4, 0, 128), (1, 256))))
-    return tlx.local_load(rows), scales
-
-
-@triton.jit
-def _read_b_half_and_scales(b_buf, bs_buf, slot, HALF: tl.constexpr):
-    # Reads from a slot, into registers: the B scales of rows [HALF * 128, HALF * 128 + 128), then
-    # those B rows. Returns (rows, scales).
-    tl.assume(slot >= 0)
-    tl.assume(slot < RING)
-    rows = _b_half_view(b_buf, slot, HALF)
-    scales = tlx.local_load(tlx.local_slice(_scale_view(bs_buf, slot), [HALF * 128, 0], [128, 4]))
-    scales = tlx.require_layout(scales, tlx.layout(shape=((32, 2, 2), (4, 2)), stride=((4, 128, 0), (1, 256))))
-    return tlx.local_load(rows), scales
-
-
-@triton.jit
 def _split_a_scales(scales):
     # Splits the A scales of 256 rows into (rows 0-127, rows 128-255). Register-only, no LDS access.
     lo, hi = tl.split(tl.permute(tl.reshape(scales, (2, 128, 4)), (1, 2, 0)))
@@ -236,18 +215,6 @@ def _dot(a, sa, b, sb, c):
     c = tlx.require_amd_wmma_layout(c, warp_bases=((0, 2), (2, 0)), reg_bases=((0, 1), (1, 0)),
                                     instr_shape=(16, 16, 128))
     return tlx.dot_scaled(a, sa, "e4m3", b, sb, "e4m3", c, tiles_per_warp=[2, 2])
-
-
-@triton.jit
-def _interleave_reads(sync_id: tl.constexpr):
-    # Scheduling hint for a dot issued with 17 LDS reads: 2 reads after each of the first 8 WMMAs,
-    # the last read after the ninth, then the remaining 7 WMMAs. Emits no instruction.
-    for _ in tl.static_range(8):
-        tlx.amd_sched_group_barrier(0x8, 1, sync_id)
-        tlx.amd_sched_group_barrier(0x100, 2, sync_id)
-    tlx.amd_sched_group_barrier(0x8, 1, sync_id)
-    tlx.amd_sched_group_barrier(0x100, 1, sync_id)
-    tlx.amd_sched_group_barrier(0x8, 7, sync_id)
 
 
 @triton.jit
@@ -326,28 +293,79 @@ def _k_step(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_d
 
 
 @triton.jit
-def _store_quadrant(c_ptr, acc, off_m, off_n, stride_cm, c_buf, QUADRANT: tl.constexpr):
-    # Stores one 128x128 output quadrant, whose first element is C[off_m, off_n], as two 64x128
-    # chunks. Each chunk is converted to C's type, written from registers to one of the two C
-    # staging slots in LDS, and copied to global memory by an asynchronous TDM store.
-    # QUADRANT: 0-3 within the tile. Quadrant 0 finds both staging slots free. A later chunk
-    # first waits until at most one TDM operation of this wave is pending, which means the
-    # previous store from its staging slot has finished.
+def _store_quadrant(c_ptr, acc, off_m, off_n, stride_cm, staging):
+    # Stores one 128x128 output quadrant, whose first element is C[off_m, off_n]. The quadrant is
+    # converted to C's type, written from registers to the LDS view `staging`, and copied to
+    # global memory by one asynchronous TDM store. The caller guarantees that `staging` is free.
     acc = tlx.require_amd_wmma_layout(acc, warp_bases=((0, 2), (2, 0)), reg_bases=((0, 1), (1, 0)),
                                       instr_shape=(16, 16, 128))
-    acc = acc.to(tlx.dtype_of(c_ptr))
+    tlx.local_store(staging, acc.to(tlx.dtype_of(c_ptr)))
+    # Every wave's writes must have reached LDS before the store reads them.
+    tlx.amd_lds_write_drain(staging)
     base = c_ptr + off_m.to(tl.int64) * stride_cm + off_n
-    desc = tl.make_tensor_descriptor(base, [128, 128], [stride_cm, tl.constexpr(1)], [64, 128])
-    for part in tl.static_range(2):
-        if QUADRANT > 0:
-            tlx.async_amd_descriptor_wait(1)
-        top, bottom = tl.split(tl.reshape(acc, (2, 64, 128)).permute(1, 2, 0))
-        chunk = top if part == 0 else bottom
-        view = c_buf[part]
-        tlx.local_store(view, chunk)
-        # Every wave's writes must have reached LDS before the store reads the slot.
-        tlx.amd_lds_write_drain(view)
-        tlx.async_amd_descriptor_store(desc, view, [part * 64, 0], clamp_bounds=False)
+    desc = tl.make_tensor_descriptor(base, [128, 128], [stride_cm, tl.constexpr(1)], [128, 128])
+    tlx.async_amd_descriptor_store(desc, staging, [0, 0], clamp_bounds=False)
+
+
+@triton.jit
+def _k_step_tail(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
+                 as_buf, bs_buf, next_m, next_n, has_next, slot, next_slot, J: tl.constexpr):
+    # Computes K step k_steps - 4 + J of a tile (J = 0..3) like _k_step, and returns the same values.
+    # Instead of a K step of this tile, `slot` is refilled with K step J of the next tile, whose
+    # origin is (next_m, next_n), when has_next. For J = 3, `next_slot` is the slot of the next
+    # tile's K step 0 (stale data without a next tile; the values read are then unused).
+    sa00, sa10 = _split_a_scales(sa)
+    sb00, sb01 = _split_b_scales(sb)
+
+    c00 = _dot(a00, sa00, b00, sb00, c00)
+    tlx.amd_sched_barrier()
+
+    # This wave's loads of the next step have landed. With a next tile, the loads issued after
+    # them are those of the two following steps; without one, only what is left of this tile.
+    if J == 0 or J == RING - 1:
+        tlx.async_amd_descriptor_wait((RING - 2) * LOADS)
+    else:
+        if has_next:
+            tlx.async_amd_descriptor_wait((RING - 2) * LOADS)
+        else:
+            tlx.async_amd_descriptor_wait((RING - J - 2) * LOADS)
+    tlx.named_barrier_arrive(0, tlx.num_warps() * 32)
+    tlx.amd_sched_barrier()
+    c01 = _dot(a00, sa00, b01, sb01, c01)
+    tlx.amd_sched_barrier()
+    tlx.named_barrier_wait(0, tlx.num_warps() * 32)
+
+    # Refill `slot` with K step J of the next tile. The cluster meets before K step 0.
+    if has_next:
+        ad, bd, asd, bsd = _descriptors_at(a_desc, b_desc, as_desc, bs_desc, next_m, next_n)
+        if J == 0:
+            tlx.cluster_barrier()
+        _load_k_step(ad, bd, asd, bsd, a_buf, b_buf, as_buf, bs_buf, J, slot)
+    tlx.amd_sched_barrier()
+
+    # C10, while reading the next step's first halves a00 and b00 with their scales.
+    a00_next, sa_next = _read_a00_and_tile_scales(a_buf, as_buf, next_slot, True)
+    b00_next, sb_next = _read_b00_and_tile_scales(b_buf, bs_buf, next_slot, True)
+    c10 = _dot(a10, sa10, b00, sb00, c10)
+    for _ in tl.static_range(12):
+        tlx.amd_sched_group_barrier(0x8, 1, 112)
+        tlx.amd_sched_group_barrier(0x100, 3, 112)
+    tlx.amd_sched_group_barrier(0x8, 4, 112)
+    tlx.amd_sched_barrier()
+
+    # C11, while reading the next step's second halves a10 and b01.
+    a10_next = _read_a_half(a_buf, next_slot, 1, True)
+    b01_next = _read_b_half(b_buf, next_slot, 1, True)
+    c11 = _dot(a10, sa10, b01, sb01, c11)
+    for _ in tl.static_range(4):
+        tlx.amd_sched_group_barrier(0x8, 1, 113)
+        tlx.amd_sched_group_barrier(0x100, 3, 113)
+    for _ in tl.static_range(10):
+        tlx.amd_sched_group_barrier(0x8, 1, 113)
+        tlx.amd_sched_group_barrier(0x100, 2, 113)
+    tlx.amd_sched_group_barrier(0x8, 2, 113)
+    tlx.amd_sched_barrier()
+    return c00, c01, c10, c11, a00_next, sa_next, b00_next, sb_next, a10_next, b01_next
 
 
 @triton.jit
@@ -371,17 +389,20 @@ def mxgemm_a8w8_flat_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.constex
     b_desc = tl.make_tensor_descriptor(b_ptr, [N // 128, 64, 2 * K], [128 * stride_bn, 2 * stride_bn,
                                                                       tl.constexpr(1)], [2, 64, 256])
 
-    # LDS buffers. A, B and their scales: four ring slots each. The 64-row pieces of an A or B
-    # slot alternate between two physical LDS partitions. C: two 64x128 staging slots.
-    operand_piece: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[256, 16]], [2, 64, 128],
-                                                                                      [2, 1, 0])
-    operand_layout: tl.constexpr = tlx.partitioned_shared_layout_encoding(2, 1, 1, operand_piece)
+    # LDS buffers. A, B and their scales: four ring slots each. C: one 128x128 staging slot,
+    # plus ca_buf and cb_buf, which alias the A and B rings: the A (B) part of a ring slot seen
+    # as one 128x128 C staging slot of the same size in bytes.
+    operand_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[256, 16]], [2, 128, 128],
+                                                                                       [2, 1, 0])
     scale_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[1024, 16]], [1, 1024], [1, 0])
     a_buf = tlx.local_alloc((2, 128, 128), tlx.dtype_of(a_ptr), RING, layout=operand_layout)
     b_buf = tlx.local_alloc((2, 128, 128), tlx.dtype_of(b_ptr), RING, layout=operand_layout)
     as_buf = tlx.local_alloc((1, 1024), tlx.dtype_of(a_scale), RING, layout=scale_layout)
     bs_buf = tlx.local_alloc((1, 1024), tlx.dtype_of(b_scale), RING, layout=scale_layout)
-    c_buf = tlx.local_alloc((64, 128), tlx.dtype_of(c_ptr), 2)
+    c_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[128, 8]], [128, 128], [1, 0])
+    c_buf = tlx.local_alloc((128, 128), tlx.dtype_of(c_ptr), 1, layout=c_layout)
+    ca_buf = tlx.local_alloc((128, 128), tlx.dtype_of(c_ptr), RING, layout=c_layout, reuse=a_buf)
+    cb_buf = tlx.local_alloc((128, 128), tlx.dtype_of(c_ptr), RING, layout=c_layout, reuse=b_buf)
 
     num_n = N // 256
     total_tiles = (M // 256) * num_n
@@ -455,95 +476,71 @@ def mxgemm_a8w8_flat_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.constex
                 c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
                 as_buf, bs_buf, off_m, off_n, UNROLLED_END + j, slots[(UNROLLED_END + j) % RING],
                 slots[(UNROLLED_END + j + 1) % RING], CLUSTER_INTERVAL)
-        # The tail takes its scales per half; only the first halves of sa and sb are used.
-        sa00, sa10 = _split_a_scales(sa)
-        sb00, sb01 = _split_b_scales(sb)
 
         # ------------------------------------------------------------ tail
         # The last four K steps. No K step of this tile is left to load, so each slot is refilled
-        # with the next tile's K steps 0-3. These steps use compiler-inserted barriers.
+        # with the next tile's K steps 0-3. The last step reads the next tile's K step 0.
         tlx.amd_sched_barrier()
         next_tile = tile + NUM_PROGRAMS
         has_next = next_tile < total_tiles
         next_m, next_n = _tile_origin(tl.minimum(next_tile, total_tiles - 1), num_n)
         tlx.amd_sched_barrier()
         for j in tl.static_range(RING):
-            slot = (phase + STEADY_END + j) % RING
-            # C00 while reading b01; C01 while reading a10.
-            b01, sb01 = _read_b_half_and_scales(b_buf, bs_buf, slot, 1)
-            c00 = _dot(a00, sa00, b00, sb00, c00)
-            _interleave_reads(101)
-            tlx.amd_sched_barrier()
-            a10, sa10 = _read_a_half_and_scales(a_buf, as_buf, slot, 1)
-            c01 = _dot(a00, sa00, b01, sb01, c01)
-            _interleave_reads(102)
-            tlx.amd_sched_barrier()
-            last_b00, last_sb00 = b00, sb00
-            # Refill the slot with K step j of the next tile. The cluster meets before K step 0.
-            if has_next:
-                ad, bd, asd, bsd = _descriptors_at(a_desc, b_desc, as_desc, bs_desc, next_m, next_n)
-                if j == 0:
-                    tlx.cluster_barrier()
-                _load_k_step(ad, bd, asd, bsd, a_buf, b_buf, as_buf, bs_buf, j, slot)
-            # Read the next K step's first halves, once this wave's loads of it have landed.
-            if j < RING - 1:
-                if has_next:
-                    tlx.async_amd_descriptor_wait((RING - 1) * LOADS)
-                else:
-                    tlx.async_amd_descriptor_wait((RING - j - 2) * LOADS)
-                next_slot = (phase + STEADY_END + j + 1) % RING
-                a00, sa00 = _read_a_half_and_scales(a_buf, as_buf, next_slot, 0)
-                b00, sb00 = _read_b_half_and_scales(b_buf, bs_buf, next_slot, 0)
-            c10 = _dot(a10, sa10, last_b00, last_sb00, c10)
-            tlx.amd_sched_barrier()
-            c11 = _dot(a10, sa10, b01, sb01, c11)
-            tlx.amd_sched_barrier()
+            c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step_tail(
+                c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
+                as_buf, bs_buf, next_m, next_n, has_next, slots[(STEADY_END + j) % RING],
+                slots[(STEADY_END + j + 1) % RING], j)
 
         # ------------------------------------------------------------ epilogue
-        # Store the four output quadrants. With a next tile, each quadrant's registers are then
-        # reused for that quadrant's dot of the next tile's K step 0.
+        # Store the four output quadrants, each in one TDM store. The next tile's K step 0 is
+        # already in registers, so its ring slot X is free: c01 is staged in the A part of X and
+        # c10 in its B part, c00 and c11 in the C staging slot. With a next tile, each quadrant's
+        # registers are then reused for that quadrant's dot of the next tile's K step 0.
         tlx.amd_sched_barrier()
         next_phase = (phase + k_steps) % RING  # ring slot of the next tile's K step 0
-        # With a next tile, this wave's loads of its K step 0 have landed after this wait.
-        tlx.async_amd_descriptor_wait((RING - 1) * LOADS)
+        x_slot = next_phase
         if has_next:
-            na00, nsa00 = _read_a_half_and_scales(a_buf, as_buf, next_phase, 0)
-            nb00, nsb00 = _read_b_half_and_scales(b_buf, bs_buf, next_phase, 0)
-
-            _store_quadrant(c_ptr, c00, off_m, off_n, stride_cm, c_buf, 0)
+            sa00, sa10 = _split_a_scales(sa)
+            sb00, sb01 = _split_b_scales(sb)
+            _store_quadrant(c_ptr, c00, off_m, off_n, stride_cm, c_buf[0])
             tlx.amd_sched_barrier()
-            c00 = _dot(na00, nsa00, nb00, nsb00, tl.zeros((128, 128), tl.float32))
-            nb01, nsb01 = _read_b_half_and_scales(b_buf, bs_buf, next_phase, 1)
+            c00 = _dot(a00, sa00, b00, sb00, tl.zeros((128, 128), tl.float32))
             tlx.amd_sched_barrier()
-
-            _store_quadrant(c_ptr, c01, off_m, off_n + 128, stride_cm, c_buf, 1)
+            _store_quadrant(c_ptr, c01, off_m, off_n + 128, stride_cm, tlx.local_view(ca_buf, x_slot))
             tlx.amd_sched_barrier()
-            c01 = _dot(na00, nsa00, nb01, nsb01, tl.zeros((128, 128), tl.float32))
-            na10, nsa10 = _read_a_half_and_scales(a_buf, as_buf, next_phase, 1)
+            c01 = _dot(a00, sa00, b01, sb01, tl.zeros((128, 128), tl.float32))
             tlx.amd_sched_barrier()
-
-            _store_quadrant(c_ptr, c10, off_m + 128, off_n, stride_cm, c_buf, 2)
+            _store_quadrant(c_ptr, c10, off_m + 128, off_n, stride_cm, tlx.local_view(cb_buf, x_slot))
             tlx.amd_sched_barrier()
-            c10 = _dot(na10, nsa10, nb00, nsb00, tl.zeros((128, 128), tl.float32))
+            c10 = _dot(a10, sa10, b00, sb00, tl.zeros((128, 128), tl.float32))
             tlx.amd_sched_barrier()
-
-            _store_quadrant(c_ptr, c11, off_m + 128, off_n + 128, stride_cm, c_buf, 3)
-            # All reads of the next tile's K step 0 are done: refill its slot with K step 4.
-            # Issued after the last C chunk, so that no chunk's wait for a free staging slot
-            # includes these loads.
+            # This wave's store of c00 is done (the stores of c01 and c10 may be pending): the C
+            # staging slot is free.
+            tlx.async_amd_descriptor_wait(2)
+            _store_quadrant(c_ptr, c11, off_m + 128, off_n + 128, stride_cm, c_buf[0])
+            tlx.amd_sched_barrier()
+            c11 = _dot(a10, sa10, b01, sb01, tl.zeros((128, 128), tl.float32))
+            tlx.amd_sched_barrier()
+            # This wave's stores from X are done (the store of c11 may be pending): refill X
+            # with the next tile's K step 4.
+            tlx.async_amd_descriptor_wait(1)
             ad, bd, asd, bsd = _descriptors_at(a_desc, b_desc, as_desc, bs_desc, next_m, next_n)
-            _load_k_step(ad, bd, asd, bsd, a_buf, b_buf, as_buf, bs_buf, RING, next_phase)
+            _load_k_step(ad, bd, asd, bsd, a_buf, b_buf, as_buf, bs_buf, RING, x_slot)
             tlx.amd_sched_barrier()
-            c11 = _dot(na10, nsa10, nb01, nsb01, tl.zeros((128, 128), tl.float32))
-            tlx.amd_sched_barrier()
-            # This wave's loads of the next tile's K step 1 have landed: K steps 2 and 3, the 8
-            # C chunks and the refill above were issued later and may still be pending.
-            tlx.async_amd_descriptor_wait((RING - 2) * LOADS + 8 + LOADS)
+            # This wave's loads of the next tile's K step 1 have landed: K steps 2 and 3, the 4
+            # C stores and the refill above were issued later and may still be pending.
+            tlx.async_amd_descriptor_wait((RING - 2) * LOADS + 4 + LOADS)
         else:
-            _store_quadrant(c_ptr, c00, off_m, off_n, stride_cm, c_buf, 0)
-            _store_quadrant(c_ptr, c01, off_m, off_n + 128, stride_cm, c_buf, 1)
-            _store_quadrant(c_ptr, c10, off_m + 128, off_n, stride_cm, c_buf, 2)
-            _store_quadrant(c_ptr, c11, off_m + 128, off_n + 128, stride_cm, c_buf, 3)
+            _store_quadrant(c_ptr, c00, off_m, off_n, stride_cm, c_buf[0])
+            tlx.amd_sched_barrier()
+            _store_quadrant(c_ptr, c01, off_m, off_n + 128, stride_cm, tlx.local_view(ca_buf, x_slot))
+            tlx.amd_sched_barrier()
+            _store_quadrant(c_ptr, c10, off_m + 128, off_n, stride_cm, tlx.local_view(cb_buf, x_slot))
+            tlx.amd_sched_barrier()
+            # This wave's store of c00 is done: the C staging slot is free.
+            tlx.async_amd_descriptor_wait(2)
+            _store_quadrant(c_ptr, c11, off_m + 128, off_n + 128, stride_cm, c_buf[0])
+            tlx.amd_sched_barrier()
         tlx.amd_sched_barrier()
         phase = next_phase
         tile = next_tile
