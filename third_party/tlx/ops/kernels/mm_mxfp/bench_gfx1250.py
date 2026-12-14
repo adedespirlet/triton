@@ -87,8 +87,11 @@ def _variant_args(args, dtype_b, out_dtype):
     fp4 = dtype_b == "float4"
     resolved.block_k = 256 if fp4 else 128
     # Unset options that _case_args may pick for the row-paired merged loop.
-    resolved.paired_auto = {name for name in ("cluster_barrier_interval", "row_pair_burst", "scale_layout",
-                                              "enable_wmma_queuing") if getattr(args, name) is None}
+    resolved.paired_auto = {
+        name
+        for name in ("cluster_barrier_interval", "row_pair_burst", "scale_layout", "enable_wmma_queuing")
+        if getattr(args, name) is None
+    }
     if resolved.cluster_barrier_interval is None:
         resolved.cluster_barrier_interval = DEFAULT_CLUSTER_BARRIER_INTERVAL
     if resolved.scale_layout is None:
@@ -136,8 +139,8 @@ def _case_args(args, case):
         resolved.static_cluster_steps = args.static_cluster_steps is not False
         if args.a_row_pairs and args.b_row_pairs and args.cluster_layout == "4x4":
             if "cluster_barrier_interval" in args.paired_auto:
-                resolved.cluster_barrier_interval = (PAIRED_CLUSTER_BARRIER_INTERVAL if k // args.block_k >= 64 else
-                                                     PAIRED_SHORT_K_CLUSTER_BARRIER_INTERVAL)
+                resolved.cluster_barrier_interval = (PAIRED_CLUSTER_BARRIER_INTERVAL if k //
+                                                     args.block_k >= 64 else PAIRED_SHORT_K_CLUSTER_BARRIER_INTERVAL)
             if "row_pair_burst" in args.paired_auto:
                 resolved.row_pair_burst = True
             if "scale_layout" in args.paired_auto:
@@ -285,26 +288,29 @@ def parse_benchmark_args(argv=None):
                         help="MX8xMX8: store A as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes")
     parser.add_argument("--b-row-pairs", action="store_true",
                         help="MX8xMX8: store B as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes")
-    parser.add_argument("--row-pair-burst", action=argparse.BooleanOptionalAction, default=None,
-                        help="MX8xMX8: issue the merged step's C00 reads in its first three WMMAs with anchored LDS "
-                        "bases (needs --merged-handoff-barrier, --a-row-pairs and --b-row-pairs; default: the "
-                        "row-paired merged loop)")
+    parser.add_argument(
+        "--row-pair-burst", action=argparse.BooleanOptionalAction, default=None,
+        help="MX8xMX8: issue the merged step's C00 reads in its first three WMMAs with anchored LDS "
+        "bases (needs --merged-handoff-barrier, --a-row-pairs and --b-row-pairs; default: the "
+        "row-paired merged loop)")
     parser.add_argument("--cross-tile-prefetch", action=argparse.BooleanOptionalAction, default=None,
                         help="prefetch next-tile inputs during the K tail (default: MX8xMX8)")
     parser.add_argument("--split-cluster-barrier", action=argparse.BooleanOptionalAction, default=None,
                         help="split the periodic cluster barrier (default: MX8xMX4)")
     parser.add_argument("--early-c-stores", action=argparse.BooleanOptionalAction, default=None,
                         help="interleave the final quadrant dots with C stores (default: MX8xMX4)")
-    parser.add_argument("--enable-wmma-queuing", action=argparse.BooleanOptionalAction, default=None,
-                        help="set SCHED_MODE[2] so WMMAs may queue behind scalar and memory work (default: MX8xMX4 "
-                        "and the row-paired merged MX8xMX8 loop)")
+    parser.add_argument(
+        "--enable-wmma-queuing", action=argparse.BooleanOptionalAction, default=None,
+        help="set SCHED_MODE[2] so WMMAs may queue behind scalar and memory work (default: MX8xMX4 "
+        "and the row-paired merged MX8xMX8 loop)")
     parser.add_argument("--group-m", type=int, choices=(4, 8), default=8)
     parser.add_argument("--num-programs", type=int, default=256, help="persistent workgroups, capped by the tile count")
     parser.add_argument("--cluster-size", type=int, choices=(1, 2, 4, 8, 16), default=16)
     parser.add_argument("--cluster-layout", choices=("linear", ) + tuple(GRID_CLUSTER_LAYOUTS), default="4x4")
-    parser.add_argument("--cluster-barrier-interval", type=int, default=None,
-                        help="cluster barrier every N input K blocks; 0 disables cluster barriers (default: 8; 32, or "
-                        "16 below 64 K blocks, for the row-paired merged loop)")
+    parser.add_argument(
+        "--cluster-barrier-interval", type=int, default=None,
+        help="cluster barrier every N input K blocks; 0 disables cluster barriers (default: 8; 32, or "
+        "16 below 64 K blocks, for the row-paired merged loop)")
     parser.add_argument("--cluster-multicast", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--xcd-remap", choices=("none", "balanced", "chunked"), default="chunked")
     parser.add_argument("--num-xcds", type=int, default=8)
@@ -396,9 +402,8 @@ def main(argv=None):
                  cross_tile_prefetch=run_args.cross_tile_prefetch, split_cluster_barrier=run_args.split_cluster_barrier,
                  early_c_stores=run_args.early_c_stores, enable_wmma_queuing=run_args.enable_wmma_queuing,
                  a_row_pairs=run_args.a_row_pairs, b_row_pairs=run_args.b_row_pairs,
-                 row_pair_burst=run_args.row_pair_burst, group_m=run_args.group_m,
-                 cluster_size=run_args.cluster_size, cluster_layout=run_args.cluster_layout,
-                 cluster_barrier_interval=run_args.cluster_barrier_interval,
+                 row_pair_burst=run_args.row_pair_burst, group_m=run_args.group_m, cluster_size=run_args.cluster_size,
+                 cluster_layout=run_args.cluster_layout, cluster_barrier_interval=run_args.cluster_barrier_interval,
                  cluster_multicast=run_args.cluster_multicast, xcd_remap=run_args.xcd_remap, num_xcds=run_args.num_xcds,
                  xcd_chunk=run_args.xcd_chunk, num_programs=run_args.num_programs,
                  benchmark_mode=run_args.benchmark_mode, benchmark_ms=run_args.benchmark_num_iters,

@@ -1616,10 +1616,9 @@ def mxgemm_tdm_persistent_kernel(
                         "partial", LOADS, GROUPED_PREFETCH, PREFETCH_B_AFTER_C10, CLUSTER_SIZE, CLUSTER_MULTICAST,
                         GROUP_SIZE_M, XCD_REMAP_MODE, CLUSTER_BARRIER_INTERVAL, CLUSTER_LAYOUT, SPLIT_CLUSTER_BARRIER,
                         MERGED_BARRIER=MERGED_HANDOFF_BARRIER, ROW_PAIR_BURST=ROW_PAIR_BURST,
-                        CLUSTER_STEP=_mxgemm_can_be_cluster_step(
-                            PEEL + j +
-                            NUM_BUFFERS, NUM_BUFFERS, CLUSTER_BARRIER_INTERVAL) if STATIC_CLUSTER_STEPS else None,
-                        a_srow=a_srow)
+                        CLUSTER_STEP=_mxgemm_can_be_cluster_step(PEEL + j +
+                                                                 NUM_BUFFERS, NUM_BUFFERS, CLUSTER_BARRIER_INTERVAL)
+                        if STATIC_CLUSTER_STEPS else None, a_srow=a_srow)
             for j in tl.static_range(REST % NUM_BUFFERS):
                 c00, c01, c10, c11, a00, sa00, b00, sb00 = _mxgemm_defer_bottom_k_step(
                     c00, c01, c10, c11, a00, sa00, b00, sb00, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, as_buf,
@@ -3669,17 +3668,17 @@ def _use_a8w8_specialized_kernel(
 ):
     """Whether this launch matches the fixed production A8W8 schedule."""
     interval = 32 if K // 128 >= 64 else 16
-    return (persistent and block_m == 256 and block_n == 256 and block_k == 128 and transpose_b
-            and num_buffers == 4 and dtype_a == "e4m3" and dtype_b == "e4m3" and scale_preshuffle and with_a_scale
-            and schedule == "sliceMNK" and l2_prefetch_distance == -1 and tdm_fusion == "partial" and not tdm_split
-            and group_size_m == 8 and cross_tile_prefetch and xcd_remap == "chunked" and num_xcds == 8
-            and xcd_chunk == 2 and cluster_size == 16 and cluster_multicast
-            and cluster_barrier_interval == interval and cluster_layout == "4x4" and not split_cluster_barrier
-            and not early_c_stores and static_slot_unroll and output_c_slots == 2 and overlap_peel
-            and merged_handoff_barrier and static_cluster_steps and scale_layout == "wave256"
-            and out_dtype in ("fp16", "bf16") and tiles_per_warp == (2, 2) and enable_wmma_queuing and a_row_pairs
-            and b_row_pairs and row_pair_burst and M % 256 == 0 and N % 256 == 0 and K % 128 == 0 and K // 128 > 4
-            and num_programs % 16 == 0 and (M // 256) * (N // 256) % num_programs == 0)
+    return (persistent and block_m == 256 and block_n == 256 and block_k == 128 and transpose_b and num_buffers == 4
+            and dtype_a == "e4m3" and dtype_b == "e4m3" and scale_preshuffle and with_a_scale and schedule == "sliceMNK"
+            and l2_prefetch_distance == -1 and tdm_fusion == "partial" and not tdm_split and group_size_m == 8
+            and cross_tile_prefetch and xcd_remap == "chunked" and num_xcds == 8 and xcd_chunk == 2
+            and cluster_size == 16 and cluster_multicast and cluster_barrier_interval == interval
+            and cluster_layout == "4x4" and not split_cluster_barrier and not early_c_stores and static_slot_unroll
+            and output_c_slots == 2 and overlap_peel and merged_handoff_barrier and static_cluster_steps
+            and scale_layout == "wave256" and out_dtype in ("fp16", "bf16") and tiles_per_warp == (2, 2)
+            and enable_wmma_queuing and a_row_pairs and b_row_pairs and row_pair_burst and M % 256 == 0 and N % 256 == 0
+            and K % 128 == 0 and K // 128 > 4 and num_programs % 16 == 0
+            and (M // 256) * (N // 256) % num_programs == 0)
 
 
 def mxgemm_tdm_pipelined(
@@ -3900,10 +3899,10 @@ def mxgemm_tdm_pipelined(
         transpose_b=TRANSPOSE_B, num_buffers=NUM_BUFFERS, dtype_a=DTYPE_A, dtype_b=DTYPE_B,
         scale_preshuffle=SCALE_PRESHUFFLE, with_a_scale=WITH_A_SCALE, schedule=SCHEDULE,
         l2_prefetch_distance=L2_PREFETCH_DISTANCE, tdm_fusion=TDM_FUSION, tdm_split=TDM_SPLIT,
-        group_size_m=GROUP_SIZE_M, persistent=PERSISTENT, cross_tile_prefetch=CROSS_TILE_PREFETCH,
-        xcd_remap=XCD_REMAP, num_xcds=NUM_XCDS, xcd_chunk=XCD_CHUNK, cluster_size=CLUSTER_SIZE,
-        cluster_multicast=CLUSTER_MULTICAST, cluster_barrier_interval=CLUSTER_BARRIER_INTERVAL,
-        cluster_layout=CLUSTER_LAYOUT, split_cluster_barrier=SPLIT_CLUSTER_BARRIER, early_c_stores=EARLY_C_STORES,
+        group_size_m=GROUP_SIZE_M, persistent=PERSISTENT, cross_tile_prefetch=CROSS_TILE_PREFETCH, xcd_remap=XCD_REMAP,
+        num_xcds=NUM_XCDS, xcd_chunk=XCD_CHUNK, cluster_size=CLUSTER_SIZE, cluster_multicast=CLUSTER_MULTICAST,
+        cluster_barrier_interval=CLUSTER_BARRIER_INTERVAL, cluster_layout=CLUSTER_LAYOUT,
+        split_cluster_barrier=SPLIT_CLUSTER_BARRIER, early_c_stores=EARLY_C_STORES,
         static_slot_unroll=STATIC_SLOT_UNROLL, output_c_slots=OUTPUT_C_SLOTS, overlap_peel=OVERLAP_PEEL,
         merged_handoff_barrier=MERGED_HANDOFF_BARRIER, static_cluster_steps=STATIC_CLUSTER_STEPS,
         scale_layout=SCALE_LAYOUT, out_dtype=OUT_DTYPE, tiles_per_warp=TILES_PER_WARP,
@@ -3919,10 +3918,11 @@ def mxgemm_tdm_pipelined(
 
     def run_kernel():
         if use_a8w8_specialized:
-            return mxgemm_a8w8_persistent_kernel[(NUM_PROGRAMS, )](
-                a, b, c, a_scale_arg, b_scale, M, N, K, a.stride(0), b.stride(0), c.stride(0),
-                a_scale_arg.stride(0), b_scale.stride(0), NUM_PROGRAMS=NUM_PROGRAMS, num_warps=4, waves_per_eu=1,
-                ctas_per_cga=(16, 1, 1), enable_wmma_queuing=True, anchor_lds_bases=True)
+            return mxgemm_a8w8_persistent_kernel[(NUM_PROGRAMS, )](a, b, c, a_scale_arg, b_scale, M, N, K, a.stride(0),
+                                                                   b.stride(0), c.stride(0), a_scale_arg.stride(0),
+                                                                   b_scale.stride(0), NUM_PROGRAMS=NUM_PROGRAMS,
+                                                                   num_warps=4, waves_per_eu=1, ctas_per_cga=(16, 1, 1),
+                                                                   enable_wmma_queuing=True, anchor_lds_bases=True)
         if PERSISTENT:
             return mxgemm_tdm_persistent_kernel[(NUM_PROGRAMS, )](
                 a, b, c, a_scale_arg, b_scale, M, N, K, a.stride(0), b.stride(0), c.stride(0), a_scale_arg.stride(0),
@@ -4020,8 +4020,7 @@ _PERSISTENT_CONFIG_KEYS = ("PERSISTENT", "NUM_PROGRAMS", "CROSS_TILE_PREFETCH", 
                            "CLUSTER_SIZE", "CLUSTER_MULTICAST", "CLUSTER_BARRIER_INTERVAL", "CLUSTER_LAYOUT",
                            "SPLIT_CLUSTER_BARRIER", "EARLY_C_STORES", "STATIC_SLOT_UNROLL", "OUTPUT_C_SLOTS",
                            "OVERLAP_PEEL", "MERGED_HANDOFF_BARRIER", "STATIC_CLUSTER_STEPS", "SCALE_LAYOUT",
-                           "ENABLE_WMMA_QUEUING", "A_ROW_PAIRS", "B_ROW_PAIRS", "ROW_PAIR_BURST",
-                           "A8W8_SPECIALIZED")
+                           "ENABLE_WMMA_QUEUING", "A_ROW_PAIRS", "B_ROW_PAIRS", "ROW_PAIR_BURST", "A8W8_SPECIALIZED")
 
 
 def matmul(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: torch.Tensor, config=None) -> torch.Tensor:

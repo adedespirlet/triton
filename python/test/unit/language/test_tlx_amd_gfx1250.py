@@ -1344,8 +1344,8 @@ def test_mxgemm_a8w8_specialized_dispatch_predicate():
         row_pair_burst=True,
     )
     assert _gfx1250_mxfp._use_a8w8_specialized_kernel(**config)
-    assert _gfx1250_mxfp._use_a8w8_specialized_kernel(
-        **(config | dict(K=8192, cluster_barrier_interval=32, out_dtype="bf16")))
+    assert _gfx1250_mxfp._use_a8w8_specialized_kernel(**(config
+                                                         | dict(K=8192, cluster_barrier_interval=32, out_dtype="bf16")))
     for changed in (
             dict(block_m=128),
             dict(dtype_b="e2m1"),

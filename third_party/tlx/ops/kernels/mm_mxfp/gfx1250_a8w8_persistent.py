@@ -96,10 +96,10 @@ def _load_k_step(ad, bd, asd, bsd, a_buf, b_buf, as_buf, bs_buf, k, slot):
         (tlx.update_tensor_descriptor(bd, add_offsets=[0, 0, k * 2 * 128], clamp_bounds=False), b_view, 10),
     ], multicast_masks=[a_mask, b_mask])
     tlx.async_amd_descriptor_load_fused([
-        (tlx.update_tensor_descriptor(asd, add_offsets=[0, k * 1024],
-                                      clamp_bounds=False), tlx.local_view(as_buf, slot), 5),
-        (tlx.update_tensor_descriptor(bsd, add_offsets=[0, k * 1024],
-                                      clamp_bounds=False), tlx.local_view(bs_buf, slot), 10),
+        (tlx.update_tensor_descriptor(asd, add_offsets=[0, k * 1024], clamp_bounds=False), tlx.local_view(as_buf,
+                                                                                                          slot), 5),
+        (tlx.update_tensor_descriptor(bsd, add_offsets=[0, k * 1024], clamp_bounds=False), tlx.local_view(bs_buf,
+                                                                                                          slot), 10),
     ], multicast_masks=[a_mask, b_mask])
 
 
@@ -306,8 +306,8 @@ def _store_quadrant(c_ptr, acc, off_m, off_n, stride_cm, staging):
 
 
 @triton.jit
-def _k_step_tail(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
-                 as_buf, bs_buf, next_m, next_n, has_next, slot, next_slot, J: tl.constexpr):
+def _k_step_tail(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, as_buf,
+                 bs_buf, next_m, next_n, has_next, slot, next_slot, J: tl.constexpr):
     # Computes K step k_steps - 4 + J of a tile (J = 0..3) like _k_step, and returns the same values.
     # Instead of a K step of this tile, `slot` is refilled with K step J of the next tile, whose
     # origin is (next_m, next_n), when has_next. For J = 3, `next_slot` is the slot of the next
@@ -383,10 +383,10 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
     # Scales: 1 row (256 data rows) x 1024 bytes. Data: 2 halves x 64 row pairs x 256 bytes.
     as_desc = tl.make_tensor_descriptor(a_scale, [M // 256, K // 32 * 256], [stride_as, tl.constexpr(1)], [1, 1024])
     bs_desc = tl.make_tensor_descriptor(b_scale, [N // 256, K // 32 * 256], [stride_bs, tl.constexpr(1)], [1, 1024])
-    a_desc = tl.make_tensor_descriptor(a_ptr, [M // 128, 64, 2 * K], [128 * stride_am, 2 * stride_am,
-                                                                      tl.constexpr(1)], [2, 64, 256])
-    b_desc = tl.make_tensor_descriptor(b_ptr, [N // 128, 64, 2 * K], [128 * stride_bn, 2 * stride_bn,
-                                                                      tl.constexpr(1)], [2, 64, 256])
+    a_desc = tl.make_tensor_descriptor(a_ptr, [M // 128, 64, 2 * K],
+                                       [128 * stride_am, 2 * stride_am, tl.constexpr(1)], [2, 64, 256])
+    b_desc = tl.make_tensor_descriptor(b_ptr, [N // 128, 64, 2 * K],
+                                       [128 * stride_bn, 2 * stride_bn, tl.constexpr(1)], [2, 64, 256])
 
     # LDS buffers. A, B and their scales: four ring slots each. C: one 128x128 staging slot,
     # plus ca_buf and cb_buf, which alias the A and B rings: the A (B) part of a ring slot seen
@@ -413,8 +413,9 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
     PREFETCH_A: tl.constexpr = K // 128 >= 64
     if PREFETCH_A:
         # One block is the request of one workgroup: 32 row pairs x 4 K steps.
-        a_pf = tl.make_tensor_descriptor(a_ptr, [M // 256, 128, 2 * K], [256 * stride_am, 2 * stride_am,
-                                                                         tl.constexpr(1)], [1, 32, 1024])
+        a_pf = tl.make_tensor_descriptor(
+            a_ptr, [M // 256, 128, 2 * K],
+            [256 * stride_am, 2 * stride_am, tl.constexpr(1)], [1, 32, 1024])
     pid = tl.program_id(0)
     tile = 16 * _remap_cluster(pid // 16, NUM_PROGRAMS // 16) + pid % 16
     phase = 0  # ring slot of K step 0 of the current tile
@@ -435,10 +436,12 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
     b00, sb = _read_b00_and_tile_scales(b_buf, bs_buf, 0, False)
     a10 = _read_a10(a_buf, 0, False)
     b01 = _read_b01(b_buf, 0, False)
-    c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(
-        tl.zeros((128, 128), tl.float32), tl.zeros((128, 128), tl.float32), tl.zeros((128, 128), tl.float32),
-        tl.zeros((128, 128), tl.float32), a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
-        as_buf, bs_buf, off_m, off_n, 0, 0, 1, CLUSTER_INTERVAL)
+    c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(tl.zeros((128, 128), tl.float32),
+                                                             tl.zeros((128, 128), tl.float32),
+                                                             tl.zeros((128, 128), tl.float32),
+                                                             tl.zeros((128, 128), tl.float32), a00, sa, b00, sb, a10,
+                                                             b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
+                                                             as_buf, bs_buf, off_m, off_n, 0, 0, 1, CLUSTER_INTERVAL)
 
     # ---------------------------------------------------------------- tiles
     while tile < total_tiles:
@@ -466,15 +469,18 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
             for j in tl.static_range(RING):
                 # i = 1 (mod 4): only the last copy refills a K step that can be a multiple of
                 # the cluster interval.
-                c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(
-                    c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
-                    as_buf, bs_buf, off_m, off_n, i + j, slots[(1 + j) % RING], slots[(2 + j) % RING],
-                    CLUSTER_INTERVAL if j == RING - 1 else 0)
+                c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01,
+                                                                         a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
+                                                                         as_buf, bs_buf, off_m, off_n, i + j,
+                                                                         slots[(1 + j) % RING], slots[(2 + j) % RING],
+                                                                         CLUSTER_INTERVAL if j == RING - 1 else 0)
         for j in tl.static_range((STEADY_END - 1) % RING):
-            c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(
-                c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
-                as_buf, bs_buf, off_m, off_n, UNROLLED_END + j, slots[(UNROLLED_END + j) % RING],
-                slots[(UNROLLED_END + j + 1) % RING], CLUSTER_INTERVAL)
+            c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01,
+                                                                     a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
+                                                                     as_buf, bs_buf, off_m, off_n, UNROLLED_END + j,
+                                                                     slots[(UNROLLED_END + j) % RING],
+                                                                     slots[(UNROLLED_END + j + 1) % RING],
+                                                                     CLUSTER_INTERVAL)
 
         # ------------------------------------------------------------ tail
         # The last four K steps. No K step of this tile is left to load, so each slot is refilled
@@ -485,10 +491,11 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
         next_m, next_n = _tile_origin(tl.minimum(next_tile, total_tiles - 1), num_n)
         tlx.amd_sched_barrier()
         for j in tl.static_range(RING):
-            c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step_tail(
-                c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
-                as_buf, bs_buf, next_m, next_n, has_next, slots[(STEADY_END + j) % RING],
-                slots[(STEADY_END + j + 1) % RING], j)
+            c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step_tail(c00, c01, c10, c11, a00, sa, b00, sb, a10,
+                                                                          b01, a_desc, b_desc, as_desc, bs_desc, a_buf,
+                                                                          b_buf, as_buf, bs_buf, next_m, next_n,
+                                                                          has_next, slots[(STEADY_END + j) % RING],
+                                                                          slots[(STEADY_END + j + 1) % RING], j)
 
         # ------------------------------------------------------------ epilogue
         # Store the four output quadrants, each in one TDM store. The next tile's K step 0 is
