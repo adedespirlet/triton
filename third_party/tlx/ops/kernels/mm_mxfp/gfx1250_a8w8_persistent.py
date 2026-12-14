@@ -144,23 +144,21 @@ def _scale_view(s_buf, slot):
 
 
 @triton.jit
-def _read_a_half(a_buf, slot, HALF: tl.constexpr, RELAXED: tl.constexpr):
-    # Reads A rows [HALF * 128, HALF * 128 + 128) of a slot from LDS into registers (16 ds_load_b128
-    # per wave).
+def _read_a10(a_buf, slot, RELAXED: tl.constexpr):
+    # Reads A rows 128-255 of a slot from LDS into registers (16 ds_load_b128 per wave).
     # RELAXED: the caller has synchronized the workgroup; the compiler adds no barrier for this read.
     tl.assume(slot >= 0)
     tl.assume(slot < RING)
-    return tlx.local_load(_a_half_view(a_buf, slot, HALF), relaxed=RELAXED)
+    return tlx.local_load(_a_half_view(a_buf, slot, 1), relaxed=RELAXED)
 
 
 @triton.jit
-def _read_b_half(b_buf, slot, HALF: tl.constexpr, RELAXED: tl.constexpr):
-    # Reads B rows [HALF * 128, HALF * 128 + 128) of a slot from LDS into registers (16 ds_load_b128
-    # per wave).
+def _read_b01(b_buf, slot, RELAXED: tl.constexpr):
+    # Reads B rows 128-255 of a slot from LDS into registers (16 ds_load_b128 per wave).
     # RELAXED: the caller has synchronized the workgroup; the compiler adds no barrier for this read.
     tl.assume(slot >= 0)
     tl.assume(slot < RING)
-    return tlx.local_load(_b_half_view(b_buf, slot, HALF), relaxed=RELAXED)
+    return tlx.local_load(_b_half_view(b_buf, slot, 1), relaxed=RELAXED)
 
 
 @triton.jit
@@ -277,8 +275,8 @@ def _k_step(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_d
     tlx.amd_sched_barrier()
 
     # C11, while reading the next step's second halves a10 and b01 (32 LDS reads).
-    a10_next = _read_a_half(a_buf, next_slot, 1, True)
-    b01_next = _read_b_half(b_buf, next_slot, 1, True)
+    a10_next = _read_a10(a_buf, next_slot, True)
+    b01_next = _read_b01(b_buf, next_slot, True)
     c11 = _dot(a10, sa10, b01, sb01, c11)
     # Order: (1 WMMA, 3 reads) x 4, (1 WMMA, 2 reads) x 10, then 2 WMMAs.
     for _ in tl.static_range(4):
@@ -354,8 +352,8 @@ def _k_step_tail(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc,
     tlx.amd_sched_barrier()
 
     # C11, while reading the next step's second halves a10 and b01.
-    a10_next = _read_a_half(a_buf, next_slot, 1, True)
-    b01_next = _read_b_half(b_buf, next_slot, 1, True)
+    a10_next = _read_a10(a_buf, next_slot, True)
+    b01_next = _read_b01(b_buf, next_slot, True)
     c11 = _dot(a10, sa10, b01, sb01, c11)
     for _ in tl.static_range(4):
         tlx.amd_sched_group_barrier(0x8, 1, 113)
@@ -435,8 +433,8 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
     tlx.async_amd_descriptor_wait((RING - 1) * LOADS)  # this wave's loads of K step 0 have landed
     a00, sa = _read_a00_and_tile_scales(a_buf, as_buf, 0, False)
     b00, sb = _read_b00_and_tile_scales(b_buf, bs_buf, 0, False)
-    a10 = _read_a_half(a_buf, 0, 1, False)
-    b01 = _read_b_half(b_buf, 0, 1, False)
+    a10 = _read_a10(a_buf, 0, False)
+    b01 = _read_b01(b_buf, 0, False)
     c00, c01, c10, c11, a00, sa, b00, sb, a10, b01 = _k_step(
         tl.zeros((128, 128), tl.float32), tl.zeros((128, 128), tl.float32), tl.zeros((128, 128), tl.float32),
         tl.zeros((128, 128), tl.float32), a00, sa, b00, sb, a10, b01, a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf,
@@ -449,8 +447,8 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
         slot1 = tl.where(phase == RING - 1, 0, phase + 1)
         a00, sa = _read_a00_and_tile_scales(a_buf, as_buf, slot1, False)
         b00, sb = _read_b00_and_tile_scales(b_buf, bs_buf, slot1, False)
-        a10 = _read_a_half(a_buf, slot1, 1, False)
-        b01 = _read_b_half(b_buf, slot1, 1, False)
+        a10 = _read_a10(a_buf, slot1, False)
+        b01 = _read_b01(b_buf, slot1, False)
         # The four ring slots of this tile: K step k uses slots[k % 4].
         slot2 = tl.where(slot1 == RING - 1, 0, slot1 + 1)
         slot3 = tl.where(slot2 == RING - 1, 0, slot2 + 1)
