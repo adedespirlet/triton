@@ -15,9 +15,9 @@ Fixed choices:
   * An L2 prefetch of A, once every four K steps, only when a tile has 64 K steps or more
     (K >= 8192). It pays off at K = 8192 and gains nothing at K = 4096, so it is disabled
     for shorter K.
-  * At a tile boundary, the last four K steps keep the schedule of the others, and the ring
-    slot of the next tile's K step 0 stages two of the four C quadrants. The A and B slots are
-    therefore not split into LDS partitions.
+  * During the final tail K step, the next tile's K step 0 is read from its LDS ring slot into
+    registers. The epilogue reuses the freed A and B regions of that slot to stage two of the
+    four C quadrants, so the A and B slots are not split into LDS partitions.
   * Compile options: num_warps=4, waves_per_eu=1, ctas_per_cga=(16, 1, 1),
     enable_wmma_queuing=True, anchor_lds_bases=True.
 
@@ -369,9 +369,10 @@ def _k_step_tail(c00, c01, c10, c11, a00, sa, b00, sb, a10, b01, a_desc, b_desc,
 
 
 @triton.jit
-def mxgemm_a8w8_flat_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-                            stride_am: tl.constexpr, stride_bn: tl.constexpr, stride_cm: tl.constexpr,
-                            stride_as: tl.constexpr, stride_bs: tl.constexpr, NUM_PROGRAMS: tl.constexpr):
+def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.constexpr, N: tl.constexpr,
+                                  K: tl.constexpr, stride_am: tl.constexpr, stride_bn: tl.constexpr,
+                                  stride_cm: tl.constexpr, stride_as: tl.constexpr, stride_bs: tl.constexpr,
+                                  NUM_PROGRAMS: tl.constexpr):
     # Computes C[M, N] = A[M, K] @ B[N, K].T for MXFP8 A and B. Each program (workgroup) computes
     # tiles first, first + NUM_PROGRAMS, ... one after the other.
     # a_ptr, b_ptr: row-paired data, stride_am / stride_bn bytes between consecutive rows.
