@@ -1,6 +1,7 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "Utility.h"
+#include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Pass/PassManager.h"
@@ -128,6 +129,67 @@ struct ReadBarrierPhaseOpConversion
   }
 };
 
+struct LdsWriteDrainOpConversion
+    : public ConvertOpToLLVMPattern<triton::amdgpu::LdsWriteDrainOp> {
+  LdsWriteDrainOpConversion(LLVMTypeConverter &typeConverter,
+                            const mlir::triton::AMD::TargetInfo &targetInfo,
+                            PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
+  }
+
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::LdsWriteDrainOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (targetInfo.getISAFamily() != triton::amdgpu::ISAFamily::CDNA5) {
+      rewriter.eraseOp(op);
+      return success();
+    }
+    Location loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(
+        loc, adaptor.getBuffer(),
+        typeConverter->convertType(op.getBuffer().getType().getElementType()),
+        rewriter);
+    auto bufferTy = op.getBuffer().getType();
+    auto bases = smemObj.getBases();
+    int64_t elemsPerBase = product(bufferTy.getShape());
+    auto encoding = bufferTy.getEncoding();
+    if (auto part = dyn_cast<ttg::PartitionedSharedEncodingAttr>(encoding)) {
+      auto allocShape = ttg::getShapePerCTA(
+          part, ttg::dropPipeliningDim(bufferTy.getAllocShape(), part));
+      auto viewShape = ttg::getShapePerCTA(
+          part, ttg::dropPipeliningDim(bufferTy.getShape(), part));
+      unsigned dim = part.getPartitionDim();
+      int64_t pieceSize = allocShape[dim] / part.getNumLogicalPieces();
+      // Subslice lowering rotates the bases so the first is the view's origin.
+      bases = bases.take_front(std::min<int64_t>(
+          bases.size(), llvm::divideCeil(viewShape[dim], pieceSize)));
+      elemsPerBase = product(viewShape) / bases.size();
+    }
+
+    int64_t dwords = std::clamp<int64_t>(
+        elemsPerBase * bufferTy.getElementType().getIntOrFloatBitWidth() / 32,
+        1, ttg::lookupThreadsPerWarp(rewriter));
+    Value lane = b.urem(getLaneId(rewriter, loc), b.i32_val(dwords));
+    // Do not rely on an atomic to one LDS partition to make writes to another
+    // partition visible to TDM.
+    for (Value base : bases) {
+      Value ptr = b.gep(base.getType(), i32_ty, base, lane);
+      LLVM::AtomicRMWOp::create(rewriter, loc, LLVM::AtomicBinOp::_or, ptr,
+                                b.i32_val(0), LLVM::AtomicOrdering::monotonic,
+                                "workgroup", /*alignment=*/4,
+                                /*isVolatile=*/true);
+    }
+    triton::amdgpu::MemoryCounterWaitOp::create(rewriter, loc, nullptr, nullptr,
+                                                rewriter.getI32IntegerAttr(0));
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+private:
+  const mlir::triton::AMD::TargetInfo &targetInfo;
+};
+
 } // namespace
 
 namespace mlir::triton::AMD {
@@ -139,5 +201,6 @@ void populateBarrierOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
   patterns.add<InitBarrierOpConversion>(typeConverter, benefit);
   patterns.add<ArriveBarrierOpConversion>(typeConverter, benefit);
   patterns.add<ReadBarrierPhaseOpConversion>(typeConverter, benefit);
+  patterns.add<LdsWriteDrainOpConversion>(typeConverter, targetInfo, benefit);
 }
 } // namespace mlir::triton::AMD

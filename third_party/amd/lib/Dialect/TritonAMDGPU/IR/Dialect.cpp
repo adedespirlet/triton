@@ -2711,7 +2711,7 @@ LogicalResult AsyncTDMCopyLocalToGlobalOp::verify() {
     return failure();
 
   auto enc = unwrapPinnedTDMLayout(smemTy.getEncoding());
-  auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc);
+  auto paddedEnc = gpu::getPaddedEncoding(enc);
   if (!paddedEnc && !llvm::isa<gpu::SwizzledSharedEncodingAttr>(enc))
     return emitOpError("Invalid shared memory layout for TDM");
 
@@ -3013,6 +3013,13 @@ void TDMPrefetchOp::setPredicateOperand(Value pred) {
 }
 Type TDMPrefetchOp::getPredicateOperandTypeLike() {
   return IntegerType::get(getContext(), 1);
+}
+
+// -- LdsWriteDrainOp --
+LogicalResult LdsWriteDrainOp::verify() {
+  if (!isa<gpu::SharedMemorySpaceAttr>(getBuffer().getType().getMemorySpace()))
+    return emitOpError("buffer must be in shared memory");
+  return success();
 }
 
 } // namespace mlir::triton::amdgpu
