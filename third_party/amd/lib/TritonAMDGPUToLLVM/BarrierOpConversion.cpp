@@ -1,6 +1,7 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "Utility.h"
+#include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Pass/PassManager.h"
@@ -149,25 +150,36 @@ struct LdsWriteDrainOpConversion
         loc, adaptor.getBuffer(),
         typeConverter->convertType(op.getBuffer().getType().getElementType()),
         rewriter);
-    // An LDS atomic completes only after the wave's queued DS writes, unlike
-    // s_wait_dscnt alone. Each lane ORs zero into its own dword at the start
-    // of the buffer: one conflict-free ds_or_b32 per wave, without changing
-    // EXEC or branching. The atomic is volatile so that no LLVM pass can fold
-    // or drop the idempotent OR.
     auto bufferTy = op.getBuffer().getType();
-    int64_t bytes = product(bufferTy.getShape()) *
-                    bufferTy.getElementType().getIntOrFloatBitWidth() / 8;
+    auto bases = smemObj.getBases();
+    int64_t elemsPerBase = product(bufferTy.getShape());
+    auto encoding = bufferTy.getEncoding();
+    if (auto part = dyn_cast<ttg::PartitionedSharedEncodingAttr>(encoding)) {
+      auto allocShape = ttg::getShapePerCTA(
+          part, ttg::dropPipeliningDim(bufferTy.getAllocShape(), part));
+      auto viewShape = ttg::getShapePerCTA(
+          part, ttg::dropPipeliningDim(bufferTy.getShape(), part));
+      unsigned dim = part.getPartitionDim();
+      int64_t pieceSize = allocShape[dim] / part.getNumLogicalPieces();
+      // Subslice lowering rotates the bases so the first is the view's origin.
+      bases = bases.take_front(std::min<int64_t>(
+          bases.size(), llvm::divideCeil(viewShape[dim], pieceSize)));
+      elemsPerBase = product(viewShape) / bases.size();
+    }
+
     int64_t dwords = std::clamp<int64_t>(
-        bytes / 4, 1, triton::gpu::lookupThreadsPerWarp(rewriter));
+        elemsPerBase * bufferTy.getElementType().getIntOrFloatBitWidth() / 32,
+        1, ttg::lookupThreadsPerWarp(rewriter));
     Value lane = b.urem(getLaneId(rewriter, loc), b.i32_val(dwords));
-    // The atomic orders after the wave's queued writes to any LDS address, so
-    // the first partition of a partitioned buffer is enough.
-    Value base = smemObj.getBases().front();
-    Value ptr = b.gep(base.getType(), i32_ty, base, lane);
-    LLVM::AtomicRMWOp::create(rewriter, loc, LLVM::AtomicBinOp::_or, ptr,
-                              b.i32_val(0), LLVM::AtomicOrdering::monotonic,
-                              "workgroup", /*alignment=*/4,
-                              /*isVolatile=*/true);
+    // Do not rely on an atomic to one LDS partition to make writes to another
+    // partition visible to TDM.
+    for (Value base : bases) {
+      Value ptr = b.gep(base.getType(), i32_ty, base, lane);
+      LLVM::AtomicRMWOp::create(rewriter, loc, LLVM::AtomicBinOp::_or, ptr,
+                                b.i32_val(0), LLVM::AtomicOrdering::monotonic,
+                                "workgroup", /*alignment=*/4,
+                                /*isVolatile=*/true);
+    }
     triton::amdgpu::MemoryCounterWaitOp::create(rewriter, loc, nullptr, nullptr,
                                                 rewriter.getI32IntegerAttr(0));
     rewriter.eraseOp(op);

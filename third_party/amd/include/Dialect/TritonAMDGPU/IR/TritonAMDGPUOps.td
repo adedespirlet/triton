@@ -2127,8 +2127,8 @@ def LdsWriteDrainOp : TT_AMDGPU_Op<"lds_write_drain"> {
     LDS (TDM stores and async stores from LDS) can still see the previous
     contents. This op makes the issuing wave's earlier shared-memory writes
     visible to such copies: each lane ORs zero into one of the first (up to
-    32) dwords at `buffer`'s base address, then the wave waits for its LDS
-    operations to complete.
+    32) dwords at each LDS partition base used by `buffer`, then the wave
+    waits once for its LDS operations to complete.
 
     Place it in every wave that wrote a buffer, after the writes and before
     the barrier that orders them with the asynchronous copy. `buffer` must

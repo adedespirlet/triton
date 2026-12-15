@@ -43,3 +43,53 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+#piece = #ttg.padded_shared<[8:+4] {order = [1, 0], shape = [4, 8]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #piece}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // GFX1250-LABEL: llvm.func @lds_write_drain_partitioned
+  // GFX1250:       %[[BASE0:.+]] = llvm.extractvalue %arg0[0]
+  // GFX1250:       %[[BASE1:.+]] = llvm.extractvalue %arg0[1]
+  // GFX1250:       %[[DWORDS:.+]] = llvm.mlir.constant(16 : i32) : i32
+  // GFX1250:       %[[IDX:.+]] = llvm.urem %{{.+}}, %[[DWORDS]] : i32
+  // GFX1250:       %[[PTR0:.+]] = llvm.getelementptr %[[BASE0]][%[[IDX]]]
+  // GFX1250:       llvm.atomicrmw volatile _or %[[PTR0]],
+  // GFX1250-NOT:   rocdl.s.wait
+  // GFX1250:       %[[PTR1:.+]] = llvm.getelementptr %[[BASE1]][%[[IDX]]]
+  // GFX1250-NOT:   rocdl.s.wait
+  // GFX1250:       llvm.atomicrmw volatile _or %[[PTR1]],
+  // GFX1250-NEXT:  rocdl.s.wait.dscnt 0
+  // GFX1250-NEXT:  llvm.return
+  // GFX942-LABEL: llvm.func @lds_write_drain_partitioned
+  // GFX942-NOT:   llvm.atomicrmw
+  // GFX942-NOT:   rocdl.s.wait
+  // GFX942:       llvm.return
+  tt.func @lds_write_drain_partitioned(%buf: !ttg.memdesc<8x8xf16, #partitioned, #smem, mutable>) {
+    amdg.lds_write_drain %buf : !ttg.memdesc<8x8xf16, #partitioned, #smem, mutable>
+    tt.return
+  }
+
+  // GFX1250-LABEL: llvm.func @lds_write_drain_second_partition
+  // GFX1250:       %[[BASE1:.+]] = llvm.extractvalue %arg0[1]
+  // GFX1250:       llvm.insertvalue %[[BASE1]], %{{.+}}[0]
+  // GFX1250:       %[[SLICE:.+]] = llvm.insertvalue %{{.+}}[3]
+  // GFX1250:       %[[SLICEBASE:.+]] = llvm.extractvalue %[[SLICE]][0]
+  // GFX1250-NOT:   llvm.atomicrmw
+  // GFX1250:       %[[PTR:.+]] = llvm.getelementptr %[[SLICEBASE]][%{{.+}}]
+  // GFX1250-NOT:   llvm.atomicrmw
+  // GFX1250:       llvm.atomicrmw volatile _or %[[PTR]],
+  // GFX1250-NEXT:  rocdl.s.wait.dscnt 0
+  // GFX1250-NEXT:  llvm.return
+  // GFX942-LABEL: llvm.func @lds_write_drain_second_partition
+  // GFX942-NOT:   llvm.atomicrmw
+  // GFX942-NOT:   rocdl.s.wait
+  // GFX942:       llvm.return
+  tt.func @lds_write_drain_second_partition(%buf: !ttg.memdesc<8x8xf16, #partitioned, #smem, mutable>) {
+    %slice = ttg.memdesc_subslice %buf [4, 0] : !ttg.memdesc<8x8xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<4x8xf16, #partitioned, #smem, mutable, 8x8>
+    amdg.lds_write_drain %slice : !ttg.memdesc<4x8xf16, #partitioned, #smem, mutable, 8x8>
+    tt.return
+  }
+}

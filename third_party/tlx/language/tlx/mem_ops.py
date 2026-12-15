@@ -2151,7 +2151,7 @@ def amd_lds_write_drain(buffer: tlx.buffered_tensor, _semantic=None) -> None:
     copy can read the previous contents. Call this in every wave after it
     writes ``buffer`` and before the barrier that orders those writes with the
     copy. Each lane ORs zero into one of the first (up to 32) dwords at
-    ``buffer``'s base address, then the wave waits for its LDS operations.
+    each LDS partition base used by ``buffer``, then the wave waits once.
     ``buffer`` must not be the destination of an asynchronous copy in flight.
     Lowers to nothing on other AMD targets.
     """
