@@ -1,35 +1,21 @@
-"""MXFP8 A8W8 GEMM for gfx1250, C = A @ B.T: one schedule, written without options.
+"""Specialized persistent A8W8 GEMM for gfx1250.
 
-This is ``mxgemm_tdm_persistent_kernel`` from gfx1250.py with every compile-time choice
-resolved to the fastest known configuration; only the problem size remains a parameter. It
-compiles to the same instructions as that kernel launched with the options below, except for
-the two choices listed last: the L2 prefetch of A and the tile boundary.
+The kernel computes ``C = A @ B.T`` from E4M3 operands with one E8M0 scale
+per 32 K elements of each row, and stores FP16 or BF16. A and B are packed
+in row pairs so one TDM row moves both rows for a K step. The ``wave256``
+scale layout gives each wave its scales in one LDS read per operand.
 
-Fixed choices:
-  * 256x256 output tiles, 128 K elements per K step, four waves per workgroup.
-  * A ring of four LDS slots; each slot holds one K step of A, B and their scales.
-  * A and B stored in row pairs (``pack_row_pairs(x, 128)``), scales in the wave256 layout
-    (``pack_scale(x, layout="wave256")``), C in a 16-bit float type.
-  * 4x4 clusters of workgroups that share A and B through TDM multicast and meet every 16 K
-    steps (every 32 when a tile has 64 K steps or more).
-  * An L2 prefetch of A, once every four K steps, only when a tile has 64 K steps or more
-    (K >= 8192). It pays off at K = 8192 and gains nothing at K = 4096, so it is disabled
-    for shorter K.
-  * During the final tail K step, the next tile's K step 0 is read from its LDS ring slot into
-    registers. The epilogue reuses the freed A and B regions of that slot to stage two of the
-    four C quadrants, so the A and B slots are not split into LDS partitions.
-  * Compile options: num_warps=4, waves_per_eu=1, ctas_per_cga=(16, 1, 1),
-    enable_wmma_queuing=True, anchor_lds_bases=True.
+Each four-wave workgroup computes 256x256 tiles with K steps of 128. TDM
+loads fill a four-slot LDS ring, and 4x4 clusters share inputs by multicast.
+This kernel builds on the tuned row-paired schedule in ``gfx1250.py``:
+it reads the next K step from LDS into registers while computing the
+current step, and prefetches A into L2 for K >= 8192.
 
-Names used throughout:
-  * a00 / a10: A rows 0-127 / 128-255 of the tile. b00 / b01: B rows 0-127 / 128-255.
-  * c00, c01, c10, c11: the four 128x128 output quadrants, c_ij = a_i0 @ b_0j.T.
-  * K step k of a tile lives in ring slot (phase + k) % 4.
-
-Scheduling hints (neither emits an instruction):
-  * ``tlx.amd_sched_barrier()``: the instruction scheduler moves nothing across this point.
-  * ``tlx.amd_sched_group_barrier(mask, n, id)``: schedule ``n`` instructions of class ``mask``
-    next. Classes: 0x4 scalar ALU, 0x8 WMMA, 0x10 TDM load, 0x100 LDS read.
+At a tile boundary, the next tile's first K step is already in registers.
+The epilogue reuses its freed A and B regions in LDS to stage ``c01`` and
+``c10``; ``c00`` and ``c11`` share the dedicated C slot. Each quadrant uses
+one TDM store, overlapped with computation of the next tile's first step
+when there is a next tile.
 """
 
 import triton
