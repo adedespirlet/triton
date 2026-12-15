@@ -23,9 +23,8 @@ XCD remapping of whole clusters (eight XCDs, chunk two).
   --scale-layout wave256 packs its scales so each wave reads both 128-row
   quadrants' scales with one LDS load.
   With --a-row-pairs and --b-row-pairs, that four-stage loop in 4x4 clusters
-  also uses a cluster barrier every 32 K blocks (16 below 64 K blocks), the
-  C00 read burst with anchored LDS bases (--row-pair-burst), wave256 scales,
-  and WMMA queuing.
+  also uses a cluster barrier every 32 K blocks (16 below 64 K blocks),
+  wave256 scales, and WMMA queuing.
 - mx8xmx4 (FP4 E2M1 B) uses BK256 with three input stages, stages C in
   retired A stages, and uses split cluster barriers, early C stores, and
   WMMA queuing (--enable-wmma-queuing, SCHED_MODE[2]): its WMMAs may then queue
@@ -89,19 +88,17 @@ def _variant_args(args, dtype_b, out_dtype):
     # Unset options that _case_args may pick for the row-paired merged loop.
     resolved.paired_auto = {
         name
-        for name in ("cluster_barrier_interval", "row_pair_burst", "scale_layout", "enable_wmma_queuing")
+        for name in ("cluster_barrier_interval", "scale_layout", "enable_wmma_queuing")
         if getattr(args, name) is None
     }
     if resolved.cluster_barrier_interval is None:
         resolved.cluster_barrier_interval = DEFAULT_CLUSTER_BARRIER_INTERVAL
     if resolved.scale_layout is None:
         resolved.scale_layout = "block128"
-    resolved.row_pair_burst = bool(resolved.row_pair_burst)
     if fp4:
         # wave256 scales and row pairs are defined for the A8W8 BK128 tile only.
         resolved.scale_layout = "block128"
         resolved.a_row_pairs = resolved.b_row_pairs = False
-        resolved.row_pair_burst = False
     if resolved.cross_tile_prefetch is None:
         resolved.cross_tile_prefetch = not fp4
     cluster_barriers = resolved.cluster_size > 1 and resolved.cluster_barrier_interval > 0
@@ -141,8 +138,6 @@ def _case_args(args, case):
             if "cluster_barrier_interval" in args.paired_auto:
                 resolved.cluster_barrier_interval = (PAIRED_CLUSTER_BARRIER_INTERVAL if k //
                                                      args.block_k >= 64 else PAIRED_SHORT_K_CLUSTER_BARRIER_INTERVAL)
-            if "row_pair_burst" in args.paired_auto:
-                resolved.row_pair_burst = True
             if "scale_layout" in args.paired_auto:
                 resolved.scale_layout = "wave256"
             if "enable_wmma_queuing" in args.paired_auto:
@@ -241,8 +236,6 @@ def _command(args, case, dtype_b):
         command.append("--a_row_pairs")
     if args.b_row_pairs:
         command.append("--b_row_pairs")
-    if args.row_pair_burst:
-        command.append("--row_pair_burst")
     if not args.cluster_multicast:
         command.append("--no-cluster_multicast")
     if not args.cross_tile_prefetch:
@@ -288,11 +281,6 @@ def parse_benchmark_args(argv=None):
                         help="MX8xMX8: store A as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes")
     parser.add_argument("--b-row-pairs", action="store_true",
                         help="MX8xMX8: store B as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes")
-    parser.add_argument(
-        "--row-pair-burst", action=argparse.BooleanOptionalAction, default=None,
-        help="MX8xMX8: issue the merged step's C00 reads in its first three WMMAs with anchored LDS "
-        "bases (needs --merged-handoff-barrier, --a-row-pairs and --b-row-pairs; default: the "
-        "row-paired merged loop)")
     parser.add_argument("--cross-tile-prefetch", action=argparse.BooleanOptionalAction, default=None,
                         help="prefetch next-tile inputs during the K tail (default: MX8xMX8)")
     parser.add_argument("--split-cluster-barrier", action=argparse.BooleanOptionalAction, default=None,
@@ -401,9 +389,9 @@ def main(argv=None):
                  static_cluster_steps=run_args.static_cluster_steps, scale_layout=run_args.scale_layout,
                  cross_tile_prefetch=run_args.cross_tile_prefetch, split_cluster_barrier=run_args.split_cluster_barrier,
                  early_c_stores=run_args.early_c_stores, enable_wmma_queuing=run_args.enable_wmma_queuing,
-                 a_row_pairs=run_args.a_row_pairs, b_row_pairs=run_args.b_row_pairs,
-                 row_pair_burst=run_args.row_pair_burst, group_m=run_args.group_m, cluster_size=run_args.cluster_size,
-                 cluster_layout=run_args.cluster_layout, cluster_barrier_interval=run_args.cluster_barrier_interval,
+                 a_row_pairs=run_args.a_row_pairs, b_row_pairs=run_args.b_row_pairs, group_m=run_args.group_m,
+                 cluster_size=run_args.cluster_size, cluster_layout=run_args.cluster_layout,
+                 cluster_barrier_interval=run_args.cluster_barrier_interval,
                  cluster_multicast=run_args.cluster_multicast, xcd_remap=run_args.xcd_remap, num_xcds=run_args.num_xcds,
                  xcd_chunk=run_args.xcd_chunk, num_programs=run_args.num_programs,
                  benchmark_mode=run_args.benchmark_mode, benchmark_ms=run_args.benchmark_num_iters,
@@ -486,8 +474,6 @@ def run_single(argv=None):
                         help="store FP8 A as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes")
     parser.add_argument("--b_row_pairs", action="store_true",
                         help="store transposed FP8 B as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes")
-    parser.add_argument("--row_pair_burst", action="store_true",
-                        help="issue the merged step's C00 reads in its first three WMMAs with anchored LDS bases")
     parser.add_argument("--cluster_barrier_interval", type=int, default=1,
                         help="align cluster requests every N input K blocks; 0 disables all cluster barriers")
     parser.add_argument("--cluster_multicast", action=argparse.BooleanOptionalAction, default=True,
@@ -579,7 +565,6 @@ def run_single(argv=None):
         ENABLE_WMMA_QUEUING=args.enable_wmma_queuing,
         A_ROW_PAIRS=args.a_row_pairs,
         B_ROW_PAIRS=args.b_row_pairs,
-        ROW_PAIR_BURST=args.row_pair_burst,
         STATIC_SLOT_UNROLL=args.static_slot_unroll,
         OUTPUT_C_SLOTS=args.output_c_slots,
         OVERLAP_PEEL=args.overlap_peel,

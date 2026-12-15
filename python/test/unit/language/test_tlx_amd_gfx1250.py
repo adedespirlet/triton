@@ -1341,7 +1341,6 @@ def test_mxgemm_a8w8_specialized_dispatch_predicate():
         enable_wmma_queuing=True,
         a_row_pairs=True,
         b_row_pairs=True,
-        row_pair_burst=True,
     )
     assert _gfx1250_mxfp._use_a8w8_specialized_kernel(**config)
     assert _gfx1250_mxfp._use_a8w8_specialized_kernel(**(config
