@@ -2711,7 +2711,9 @@ LogicalResult AsyncTDMCopyLocalToGlobalOp::verify() {
     return failure();
 
   auto enc = unwrapPinnedTDMLayout(smemTy.getEncoding());
-  auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc);
+  // A partitioned layout is supported when its pieces are padded: each warp
+  // then stores a tile that lies in one piece.
+  auto paddedEnc = gpu::getPaddedEncoding(enc);
   if (!paddedEnc && !llvm::isa<gpu::SwizzledSharedEncodingAttr>(enc))
     return emitOpError("Invalid shared memory layout for TDM");
 

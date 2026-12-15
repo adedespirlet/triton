@@ -160,8 +160,10 @@ struct LdsWriteDrainOpConversion
     int64_t dwords = std::clamp<int64_t>(
         bytes / 4, 1, triton::gpu::lookupThreadsPerWarp(rewriter));
     Value lane = b.urem(getLaneId(rewriter, loc), b.i32_val(dwords));
-    Value ptr =
-        b.gep(smemObj.getBase().getType(), i32_ty, smemObj.getBase(), lane);
+    // The atomic orders after the wave's queued writes to any LDS address, so
+    // the first partition of a partitioned buffer is enough.
+    Value base = smemObj.getBases().front();
+    Value ptr = b.gep(base.getType(), i32_ty, base, lane);
     LLVM::AtomicRMWOp::create(rewriter, loc, LLVM::AtomicBinOp::_or, ptr,
                               b.i32_val(0), LLVM::AtomicOrdering::monotonic,
                               "workgroup", /*alignment=*/4,
